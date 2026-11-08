@@ -9,6 +9,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `natto.compact`: compact coordinates of ICTs (at most one `z` index per stored
+  component) with their exact lift, selection and metric, compact couplings,
+  harmonics, rotations and generators, and compact extraction and embedding of
+  physical tensors; see [](compact.md).
 - `Operator.radicand`: an operator may carry an overall factor $\sqrt{s}$, with $s$ a
   square-free integer.
 

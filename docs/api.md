@@ -32,6 +32,25 @@ The arguments shared by the reduction builders:
 - `basis`: `"dual"` for the mappings and their exact duals, or `"orthonormal"` for the
   self-dual basis.
 
+## Compact coordinates
+
+These are in the submodule, e.g. `from natto.compact import get_compact_coupling`;
+see [](compact.md). Each returns a `CompactArray`, exact rational entries with an
+optional radicand, whose `numpy()` gives a float array.
+
+| function | returns |
+|---|---|
+| `get_retained_components(ell)` | the axis counts `(a, b, c)` of the `2 ell + 1` stored components, in order |
+| `get_lift(ell)` | `U`, shape `(3,) * ell + (2 ell + 1,)`: compact to full ICT |
+| `get_selection(ell)` | `S`, shape `(2 ell + 1,) + (3,) * ell`: full ICT to compact |
+| `get_metric(ell)` | `G = U^T U`, the Frobenius product in compact coordinates |
+| `get_compact_coupling(l1, l2, l3, normalize="legendre")` | `S K (U x U)`, shape `(2 l3 + 1, 2 l1 + 1, 2 l2 + 1)` |
+| `get_compact_harmonic(ell, normalize="legendre")` | the harmonic as a matrix over `get_monomials(ell)` |
+| `get_compact_generators(ell)` | `J(e_x), J(e_y), J(e_z)`, the rotation generators |
+| `get_compact_rotation(R, ell)` | `D(R) = S R^(x)ell U`, numerically, batched |
+| `get_compact_extraction(n, symmetry=None, basis="dual")` | `S A` per `(ell, p)`: physical tensor to compact ICT |
+| `get_compact_embedding(n, symmetry=None, basis="dual")` | `B U` per `(ell, p)`: compact ICT to physical tensor |
+
 ## Applying operators
 
 | function | returns | see |
