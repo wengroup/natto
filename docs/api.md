@@ -42,6 +42,7 @@ optional radicand, whose `numpy()` gives a float array.
 |---|---|
 | `get_retained_components(ell)` | the axis counts `(a, b, c)` of the `2 ell + 1` stored components, in order |
 | `get_lift(ell)` | `U`, shape `(3,) * ell + (2 ell + 1,)`: compact to full ICT |
+| `get_lift_rows(ell)` | the distinct rows of `U`, one per monomial in `get_monomials` order, built without the `3^ell` rows |
 | `get_selection(ell)` | `S`, shape `(2 ell + 1,) + (3,) * ell`: full ICT to compact |
 | `get_metric(ell)` | `G = U^T U`, the Frobenius product in compact coordinates |
 | `get_compact_coupling(l1, l2, l3, normalize="legendre")` | `S K (U x U)`, shape `(2 l3 + 1, 2 l1 + 1, 2 l2 + 1)` |
@@ -50,6 +51,45 @@ optional radicand, whose `numpy()` gives a float array.
 | `get_compact_rotation(R, ell)` | `D(R) = S R^(x)ell U`, numerically, batched |
 | `get_compact_extraction(n, symmetry=None, basis="dual")` | `S A` per `(ell, p)`: physical tensor to compact ICT |
 | `get_compact_embedding(n, symmetry=None, basis="dual")` | `B U` per `(ell, p)`: compact ICT to physical tensor |
+
+## Tensor-product expressions
+
+These are in the submodule `natto.expression`. They write a tensor product of
+compact features with a coefficient per path, `z[l3] = sum_p w_p K_p(x[l1], y[l2])`,
+as its exact nonzero terms `c x[a] y[b]`, with `x` and `y` flattened in weight order.
+
+| function | returns |
+|---|---|
+| `get_tp_expression(paths, normalize="legendre", L1=None, L2=None)` | a `TPExpression`: per path, its `Term(output, a, b, coefficient)`s, with exact rational coefficients times the path's `sqrt(radicand)`; `L1`, `L2` set the input layout (default: the largest weights the paths read, `path_L1`, `path_L2`) |
+| `share(expression)` | a `Sharing`: the distinct products `(a, b)` and the terms that use each |
+| `symmetrize(expression)` | the expression of a self-product (`x = y`), with `x[a] x[b]` and `x[b] x[a]` merged and cancelled terms dropped |
+| `align_x(expression, normalize="legendre")` | per path, the exact `CompactArray` `M_p` of shape `(2 l3 + 1, (L1 + 1)^2)`: the path with `y` fixed to the harmonics of the unit vector `x`, so that `K_p(x, h(n)) = D(Q)^-1 M_p D(Q) x` for any rotation with `Q n = x` |
+
+`TPExpression.counts()` gives the number of nonzero terms and of distinct products
+`x[a] y[b]`. The coefficients `w_p` are symbolic: how they are learned, batched or
+evaluated is up to the caller.
+
+## Batched operations (`natto.ops`)
+
+The submodule `natto.ops` evaluates compact features in PyTorch, batched and with
+gradients. It needs PyTorch (`pip install natto[ops]`); nothing else in natto
+imports it. Features have shape `(..., S, F, (L + 1)^2)`: S sectors (1, or 2 with a
+Z2 grading where sector 1 is odd), F channels, and the compact layout.
+
+| name | what it is |
+|---|---|
+| `Harmonics(L)` | module: unit vectors `(..., 3)` to compact harmonics `(..., (L + 1)^2)` |
+| `CompactRotation(L)` | module: rotations `(..., 3, 3)` to `D_l(Q)`, `l = 0, ..., L`, by one recurrence |
+| `edge_frame(n)` | a smooth rotation `Q` with `Q n = x` for each unit vector `n`, on two charts |
+| `EdgeTP(paths, L1, L2, L3, strategy="dense", parity=False)` | module: `forward(x, y, W)`, x `(..., S, F, W1)`, y `(..., W2)` without channels, path weights `W (..., S or 1, P, F)`; with `parity`, path p routes sector e to e XOR (l2 mod 2) |
+| `AtomTP(paths, L1, L2, L3, strategy="dense", Nz=1)` | module: `forward(x, y, W, index=None)`, x and y `(..., Nz, F, W)`, `W (P, F)` or `(2, 2, P, F)`, or a table of them that `index` selects per row |
+| `EDGE_STRATEGIES`, `ATOM_STRATEGIES` | the evaluation strategies by name: `dense`, `shared`, `harmonic_first`, `edge_frame`; `dense`, `shared`, `folded`, `self`, `self_folded` |
+| `GENERAL_STRATEGY` | for each atom strategy, the one to use when y is not x |
+| `ExactBuffers` | base module whose coefficient buffers are regenerated from float64 on every cast |
+
+All strategies give the same outputs and derivatives; they differ in arithmetic
+and memory, so the best one depends on the hardware. The weights are inputs: how
+they are produced is up to the caller.
 
 ## Applying operators
 

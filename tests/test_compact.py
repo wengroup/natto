@@ -25,6 +25,7 @@ from natto.compact import (
     get_compact_harmonic,
     get_compact_rotation,
     get_lift,
+    get_lift_rows,
     get_metric,
     get_monomials,
     get_retained_components,
@@ -131,6 +132,15 @@ def test_lift_is_natural(ell):
     U = get_lift(ell).numpy()
     for j in range(2 * ell + 1):
         assert is_symmetric_traceless(U[..., j], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("ell", WEIGHTS)
+def test_lift_rows(ell):
+    # the rows by monomial, built without the 3^l rows, are those of the full lift
+    U = get_lift(ell).exact()
+    rows = get_lift_rows(ell).exact()
+    for m, (a, b, c) in enumerate(get_monomials(ell)):
+        assert (rows[m] == U[(0,) * a + (1,) * b + (2,) * c]).all()
 
 
 @pytest.mark.parametrize("ell", WEIGHTS)

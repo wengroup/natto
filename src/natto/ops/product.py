@@ -1,0 +1,173 @@
+r"""Batched compact tensor products with given path weights.
+
+A tensor product of compact features x and y over paths p = (l1, l2, l3) sums the
+couplings of its paths, each scaled by a path weight:
+
+    z[l3] = \sum_p W_p K_p(x[l1], y[l2]).
+
+The weights are inputs, per channel and possibly per row of the batch; how they
+are produced, learned or not, is up to the caller. Features carry a sector axis S:
+1 without a Z2 grading, 2 with one, where sector 1 is odd. ``EdgeTP`` takes a
+second input without sectors or channels, such as the harmonics of an edge;
+``AtomTP`` takes two feature tensors. The evaluation strategy is chosen by name
+(see `natto.ops.strategies`); all strategies give the same outputs and derivatives.
+"""
+
+import torch
+from torch import Tensor, nn
+
+from natto.expression import get_tp_expression
+from natto.ops.strategies import ATOM_STRATEGIES, EDGE_STRATEGIES
+
+Path = tuple[int, int, int]
+
+
+class EdgeTP(nn.Module):
+    r"""Tensor product of features with a second input that has no channel.
+
+    With ``parity=False`` each sector keeps its own: z[e] = \sum_p W_{e p}
+    K_p(x[e], y). With ``parity=True``, weight l2 of y is odd for odd l2, so path p
+    takes input sector e to output sector e XOR (l2 mod 2); one input sector then
+    gives two output sectors.
+
+    Args:
+        paths: The paths (l1, l2, l3), in the order of the weights.
+        L1: Maximum weight of x, which sets its layout.
+        L2: Maximum weight of y, likewise.
+        L3: The output weights, in the order of the output; a weight without paths
+            gives zeros.
+        strategy: One of ``EDGE_STRATEGIES``. ``edge_frame`` needs y to be the
+            harmonics of a unit vector, as made by `natto.ops.Harmonics`.
+        parity: Route sectors by the parity of l2, as above.
+
+    Example::
+
+        tp = EdgeTP([(1, 1, 0), (1, 1, 2)], 1, 1, [0, 2], strategy="edge_frame")
+        z = tp(x, Harmonics(1)(n), W)  # x (E, 1, F, 4), W (E, 1, 2, F)
+    """
+
+    def __init__(
+        self,
+        paths: list[Path],
+        L1: int,
+        L2: int,
+        L3: list[int],
+        strategy: str = "dense",
+        parity: bool = False,
+    ):
+        super().__init__()
+        self.strategy = strategy
+        self.parity = parity
+        self.expression = get_tp_expression(paths, L1=L1, L2=L2)
+        self.plan = _plan(EDGE_STRATEGIES, strategy, self.expression, list(L3))
+        if parity:
+            l2 = torch.tensor([l2 for _, l2, _ in self.expression.paths])
+            odd = (l2[self.plan.row_path] % 2).bool()
+            self.register_buffer("odd_rows", odd, persistent=False)
+
+    def forward(self, x: Tensor, y: Tensor, W: Tensor) -> Tensor:
+        """
+        Args:
+            x: Shape (..., S, F, (L1 + 1)^2).
+            y: Shape (..., (L2 + 1)^2).
+            W: Path weights, shape (..., S or 1, P, F).
+
+        Returns:
+            Shape (..., S, F, sum(2 l3 + 1)), with S = 2 under ``parity`` and the
+            batch shape ... of x, y and W broadcast.
+        """
+        # the batch shape is that of x, y and W broadcast, whether or not a strategy
+        # reads y: x carries it into every plan (a view, no copy)
+        batch = torch.broadcast_shapes(x.shape[:-3], y.shape[:-1], W.shape[:-3])
+        x = x.expand(*batch, *x.shape[-3:])
+        ctx = self.plan.prepare(y)
+        S = self.plan.edge_partial(x, ctx, W)  # (..., S, F, rows)
+        if self.parity:
+            if S.shape[-3] == 2:  # rows of odd l2 move to the other sector
+                S = torch.where(self.odd_rows, S.flip(-3), S)
+            else:
+                zero = torch.zeros_like(S)
+                S = torch.cat(
+                    [
+                        torch.where(self.odd_rows, zero, S),
+                        torch.where(self.odd_rows, S, zero),
+                    ],
+                    dim=-3,
+                )
+
+        return self.plan.finish(S, ctx)
+
+
+class AtomTP(nn.Module):
+    r"""Tensor product of two feature tensors with the same sectors and channels.
+
+    With one sector, z = \sum_p W_p K_p(x, y). With two, output sector d sums the
+    products of sectors e and f with e XOR f = d, each with its own weights
+    W_{e f p}. The weights may be one set for the whole batch or a table whose rows
+    ``index`` selects per batch row, so that strategies such as ``folded`` work
+    once per table row instead of once per batch row.
+
+    Args:
+        paths: The paths (l1, l2, l3), in the order of the weights.
+        L1: Maximum weight of x, which sets its layout.
+        L2: Maximum weight of y, likewise.
+        L3: The output weights, in the order of the output; a weight without paths
+            gives zeros.
+        strategy: One of ``ATOM_STRATEGIES``. ``self`` and ``self_folded`` need y to
+            be x.
+        Nz: Number of sectors, 1 or 2.
+    """
+
+    def __init__(
+        self,
+        paths: list[Path],
+        L1: int,
+        L2: int,
+        L3: list[int],
+        strategy: str = "dense",
+        Nz: int = 1,
+    ):
+        super().__init__()
+        if Nz not in (1, 2):
+            raise ValueError(f"Nz must be 1 or 2; got {Nz}")
+        self.strategy = strategy
+        self.Nz = Nz
+        self.expression = get_tp_expression(paths, L1=L1, L2=L2)
+        self.plan = _plan(ATOM_STRATEGIES, strategy, self.expression, list(L3), Nz)
+        if Nz == 2:
+            # S_z2[d, e, f] = 1 if e XOR f == d
+            S = torch.tensor([[[1.0, 0.0], [0.0, 1.0]], [[0.0, 1.0], [1.0, 0.0]]])
+            self.register_buffer("S_z2", S, persistent=False)
+
+    def forward(
+        self, x: Tensor, y: Tensor, W: Tensor, index: Tensor | None = None
+    ) -> Tensor:
+        """
+        Args:
+            x: Shape (..., Nz, F, (L1 + 1)^2).
+            y: Shape (..., Nz, F, (L2 + 1)^2).
+            W: Path weights, shape (P, F) for Nz = 1 and (2, 2, P, F) for Nz = 2,
+                or a table of them with a leading axis T if ``index`` is given.
+            index: Row of the table for each batch row, shape (...), or None.
+
+        Returns:
+            Shape (..., Nz, F, sum(2 l3 + 1)).
+
+        Raises:
+            ValueError: If a ``self`` strategy gets a y that is not x.
+        """
+        if self.plan.requires_identical_inputs and y is not x:
+            raise ValueError(f"The {self.strategy!r} strategy needs y to be x.")
+        if self.Nz == 1:
+            return self.plan.weighted(x, y, W, index)
+
+        return self.plan.sectors(x, y, W, index, self.S_z2)
+
+
+def _plan(strategies: dict, strategy: str, expression, L3: list[int], *args):
+    if strategy not in strategies:
+        raise ValueError(
+            f"strategy must be one of {tuple(strategies)}; got {strategy!r}"
+        )
+
+    return strategies[strategy](expression, L3, *args)

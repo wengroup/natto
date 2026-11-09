@@ -1,0 +1,221 @@
+"""Every evaluation strategy of the natto.ops tensor products against dense."""
+
+import functools
+import itertools
+
+import pytest
+import torch
+
+from natto.expression import get_tp_expression
+from natto.ops import ATOM_STRATEGIES, EDGE_STRATEGIES, AtomTP, EdgeTP, Harmonics
+
+from .helpers import evaluate_expression, random_features
+
+E, F = 5, 3
+
+
+def close(a, b):
+    torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
+
+
+def check(f_ref, f, args):
+    """Values, first and second derivatives of f against f_ref."""
+    args = tuple(t.clone().requires_grad_(True) for t in args)
+    close(f(*args), f_ref(*args))
+    # an input the output does not depend on has zero derivatives
+    grad = functools.partial(
+        torch.autograd.grad, allow_unused=True, materialize_grads=True
+    )
+    ga = grad(f_ref(*args).pow(2).sum(), args, create_graph=True)
+    gb = grad(f(*args).pow(2).sum(), args, create_graph=True)
+    for u, v in zip(ga, gb):
+        close(v, u)
+    ha = grad(sum(g.sum() for g in ga), args)
+    hb = grad(sum(g.sum() for g in gb), args)
+    for u, v in zip(ha, hb):
+        close(v, u)
+
+
+def paths(L1, L2, L3, polar=False):
+    """Paths (l1, l2, l3) by output weight; ``polar`` keeps even l1 + l2 + l3."""
+    return [
+        (l1, l2, l3)
+        for l3 in L3
+        for l1, l2 in itertools.product(range(L1 + 1), range(L2 + 1))
+        if abs(l1 - l2) <= l3 <= l1 + l2 and not (polar and (l1 + l2 + l3) % 2)
+    ]
+
+
+def edge_check(strategy, L1, L2, L3=None, S=1, parity=False, polar=False):
+    L3 = list(range(max(L1, L2) + 1)) if L3 is None else L3
+    p = paths(L1, L2, L3, polar)
+    ref = EdgeTP(p, L1, L2, L3, "dense", parity)
+    new = EdgeTP(p, L1, L2, L3, strategy, parity)
+    h = Harmonics(L2)
+    g = torch.Generator().manual_seed(1)
+    x = random_features((E, S, F), L1, seed=0)
+    v = torch.randn(E, 3, generator=g)
+    W = torch.randn(E, S, len(p), F, generator=g)
+
+    # y is always the harmonics of an edge direction, so differentiate by the edge
+    def edge(tp):
+        return lambda x, v, W: tp(x, h(torch.nn.functional.normalize(v, dim=-1)), W)
+
+    check(edge(ref), edge(new), (x, v, W))
+    # each path alone, odd paths included
+    for k in range(len(p)):
+        one = torch.zeros_like(W)
+        one[..., k, :] = W[..., k, :]
+        close(edge(new)(x, v, one), edge(ref)(x, v, one))
+
+
+@pytest.mark.parametrize("strategy", [s for s in EDGE_STRATEGIES if s != "dense"])
+def test_edge(strategy):
+    # two sectors routed by the parity of l2, and y wider than x
+    edge_check(strategy, 2, 3, S=2, parity=True)
+
+
+@pytest.mark.parametrize("strategy", [s for s in EDGE_STRATEGIES if s != "dense"])
+@pytest.mark.parametrize(
+    "L1, L2, L3, S, parity, polar",
+    [
+        # reads only the scalar of the wider y: no direction to rotate
+        (0, 2, [0], 1, False, False),
+        # a selected output leaves the higher weights of y unread
+        (2, 2, [1], 1, False, False),
+        # one input sector feeding two by parity, over a subset of paths
+        (2, 2, None, 1, True, True),
+    ],
+)
+def test_edge_cases(strategy, L1, L2, L3, S, parity, polar):
+    edge_check(strategy, L1, L2, L3, S, parity, polar)
+
+
+@pytest.mark.parametrize("strategy", EDGE_STRATEGIES)
+@pytest.mark.parametrize("p", [[(0, 0, 0)], paths(1, 1, [0, 1])])
+def test_edge_broadcast(strategy, p):
+    # batched edges with one x and W for all: the output keeps the edge batch, also
+    # when y does not enter the values (scalar paths); against dense on explicitly
+    # expanded inputs
+    L1, L2 = max(l1 for l1, _, _ in p), max(l2 for _, l2, _ in p)
+    L3 = sorted({l3 for _, _, l3 in p})
+    ref = EdgeTP(p, L1, L2, L3, "dense")
+    new = EdgeTP(p, L1, L2, L3, strategy)
+    h = Harmonics(L2)
+    x = random_features((1, F), L1, seed=0)
+    v = torch.randn(E, 3, generator=torch.Generator().manual_seed(1))
+    W = torch.randn(1, len(p), F, generator=torch.Generator().manual_seed(2))
+
+    def edge(tp, expand):
+        def f(x, v, W):
+            if expand:
+                x, W = x.expand(E, *x.shape), W.expand(E, *W.shape)
+
+            return tp(x, h(torch.nn.functional.normalize(v, dim=-1)), W)
+
+        return f
+
+    check(edge(ref, True), edge(new, False), (x, v, W))
+
+
+def test_edge_frame_poles():
+    # +-x, where the frame is the identity or a flip, the chart boundary n_x = 0,
+    # and directions just either side of it and of the poles
+    eps = 1e-9
+    v = torch.tensor(
+        [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.6, 0.8],
+            [eps, 0.6, 0.8],
+            [-eps, 0.6, 0.8],
+            [1.0, eps, -eps],
+            [-1.0, eps, eps],
+        ]
+    )
+    p = paths(2, 2, [0, 1, 2])
+    ref = EdgeTP(p, 2, 2, [0, 1, 2], "dense", parity=True)
+    new = EdgeTP(p, 2, 2, [0, 1, 2], "edge_frame", parity=True)
+    h = Harmonics(2)
+    x = random_features((len(v), 2, F), 2, seed=0)
+    W = torch.randn(len(v), 2, len(p), F, generator=torch.Generator().manual_seed(2))
+
+    def edge(tp):
+        return lambda x, v, W: tp(x, h(torch.nn.functional.normalize(v, dim=-1)), W)
+
+    check(edge(ref), edge(new), (x, v, W))
+
+
+@pytest.mark.parametrize("L1, L2, L3", [(2, 3, [0, 1, 2]), (0, 2, [0])])
+def test_dense_matches_expression(L1, L2, L3):
+    # dense against the exact terms; y carries no sector or channel and the weights
+    # no sector, so the evaluation broadcasts them
+    p = paths(L1, L2, L3)
+    x = random_features((E, 2, F), L1, seed=0)
+    y = random_features((E,), L2, seed=1)
+    W = torch.randn(E, 1, len(p), F, generator=torch.Generator().manual_seed(2))
+    z = EdgeTP(p, L1, L2, L3)(x, y, W)
+    expr = get_tp_expression(p, L1=L1, L2=L2)
+    close(z, evaluate_expression(expr, x, y[:, None, None], W.mT))
+
+
+def atom_check(strategy, L1, L2, L3, Nz, table, only=None):
+    p = paths(L1, L2, L3) if only is None else only
+    ref = AtomTP(p, L1, L2, L3, "dense", Nz)
+    new = AtomTP(p, L1, L2, L3, strategy, Nz)
+    g = torch.Generator().manual_seed(3)
+    shape = (len(p), F) if Nz == 1 else (2, 2, len(p), F)
+    W = torch.randn(((3,) if table else ()) + shape, generator=g)
+    index = torch.tensor([0, 2, 1, 1, 0]) if table else None
+    x = random_features((E, Nz, F), L1, seed=1)
+    # the self-product, as in the hyper moment, then the general one
+    if L1 == L2:
+        check(
+            lambda x, W: ref(x, x, W, index), lambda x, W: new(x, x, W, index), (x, W)
+        )
+    if not strategy.startswith("self"):
+        y = random_features((E, Nz, F), L2, seed=2)
+        check(
+            lambda x, y, W: ref(x, y, W, index),
+            lambda x, y, W: new(x, y, W, index),
+            (x, y, W),
+        )
+
+
+@pytest.mark.parametrize("strategy", [s for s in ATOM_STRATEGIES if s != "dense"])
+def test_atom(strategy):
+    # two sectors and a weight table indexed per atom
+    atom_check(strategy, 2, 2, [0, 1, 2], Nz=2, table=True)
+
+
+@pytest.mark.parametrize(
+    "strategy, L1, L2, L3, Nz, table, only",
+    [
+        # unequal inputs, as in the later hyper-moment products, and selected
+        # outputs that leave weight 1 of y unread
+        ("shared", 2, 1, [0, 3], 1, False, None),
+        ("folded", 2, 1, [0, 3], 1, False, None),
+        # one sector, a table, and an output weight with a single path
+        ("shared", 1, 1, [0, 2], 1, True, None),
+        ("folded", 1, 1, [0, 2], 1, True, None),
+        ("self", 1, 1, [0, 2], 1, True, None),
+        ("self_folded", 1, 1, [0, 2], 1, True, None),
+        # only the antisymmetric path x (x) x: zero within a sector, nonzero
+        # between two
+        ("self", 1, 1, [1], 1, False, [(1, 1, 1)]),
+        ("self_folded", 1, 1, [1], 1, False, [(1, 1, 1)]),
+        ("self", 1, 1, [1], 2, False, [(1, 1, 1)]),
+        ("self_folded", 1, 1, [1], 2, False, [(1, 1, 1)]),
+    ],
+)
+def test_atom_cases(strategy, L1, L2, L3, Nz, table, only):
+    atom_check(strategy, L1, L2, L3, Nz, table, only)
+
+
+def test_self_strategy_needs_x():
+    tp = AtomTP(paths(1, 1, [0]), 1, 1, [0], "self")
+    x = random_features((E, 1, F), 1)
+    with pytest.raises(ValueError, match="needs y to be x"):
+        tp(x, x.clone(), torch.ones(1, F))

@@ -168,6 +168,30 @@ def get_lift(ell: int) -> CompactArray:
 
 
 @functools.cache
+def get_lift_rows(ell: int) -> CompactArray:
+    """The distinct rows of the lift U_l, one per monomial, in `get_monomials` order.
+
+    A row of U_l depends only on the axis counts (a, b, c) of its full index, so
+    the (l + 1)(l + 2) / 2 rows of the monomials are all of its distinct rows. They
+    come from the trace recurrence directly, without the 3^l rows of `get_lift`.
+
+    Args:
+        ell: The weight.
+
+    Returns:
+        Shape (number of monomials, 2 l + 1); row m is U_l at any full index with
+        the axis counts of monomial m.
+    """
+    retained = {counts: j for j, counts in enumerate(get_retained_components(ell))}
+    entries = {}
+    for m, counts in enumerate(get_monomials(ell)):
+        for key, value in _reduce_counts(counts).items():
+            entries[(m, retained[key])] = Fraction(value)
+
+    return CompactArray((len(get_monomials(ell)), 2 * ell + 1), entries)
+
+
+@functools.cache
 def get_selection(ell: int) -> CompactArray:
     """The selection S_l, which gathers the retained components of a full tensor.
 
