@@ -1,6 +1,5 @@
 """Every evaluation strategy of the natto.ops tensor products against dense."""
 
-import functools
 import itertools
 
 import pytest
@@ -9,31 +8,9 @@ import torch
 from natto.expression import get_tp_expression
 from natto.ops import ATOM_STRATEGIES, EDGE_STRATEGIES, AtomTP, EdgeTP, Harmonics
 
-from .helpers import evaluate_expression, random_features
+from .helpers import check, close, evaluate_expression, random_features
 
 E, F = 5, 3
-
-
-def close(a, b):
-    torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
-
-
-def check(f_ref, f, args):
-    """Values, first and second derivatives of f against f_ref."""
-    args = tuple(t.clone().requires_grad_(True) for t in args)
-    close(f(*args), f_ref(*args))
-    # an input the output does not depend on has zero derivatives
-    grad = functools.partial(
-        torch.autograd.grad, allow_unused=True, materialize_grads=True
-    )
-    ga = grad(f_ref(*args).pow(2).sum(), args, create_graph=True)
-    gb = grad(f(*args).pow(2).sum(), args, create_graph=True)
-    for u, v in zip(ga, gb):
-        close(v, u)
-    ha = grad(sum(g.sum() for g in ga), args)
-    hb = grad(sum(g.sum() for g in gb), args)
-    for u, v in zip(ha, hb):
-        close(v, u)
 
 
 def paths(L1, L2, L3, polar=False):
@@ -197,6 +174,7 @@ def test_atom(strategy):
         # outputs that leave weight 1 of y unread
         ("shared", 2, 1, [0, 3], 1, False, None),
         ("folded", 2, 1, [0, 3], 1, False, None),
+        ("fused", 2, 1, [0, 3], 1, False, None),
         # one sector, a table, and an output weight with a single path
         ("shared", 1, 1, [0, 2], 1, True, None),
         ("folded", 1, 1, [0, 2], 1, True, None),
@@ -214,8 +192,61 @@ def test_atom_cases(strategy, L1, L2, L3, Nz, table, only):
     atom_check(strategy, L1, L2, L3, Nz, table, only)
 
 
+@pytest.mark.parametrize(
+    "strategy",
+    [s for s in ATOM_STRATEGIES if s != "dense" and not s.startswith("self")],
+)
+@pytest.mark.parametrize(
+    "x_batch, y_batch",
+    [
+        ((1,), (3,)),  # x broadcast over the rows of y
+        ((0,), (0,)),  # no atoms
+    ],
+)
+def test_atom_broadcast(strategy, x_batch, y_batch):
+    p = paths(1, 1, [0, 1, 2])
+    ref = AtomTP(p, 1, 1, [0, 1, 2], "dense")
+    new = AtomTP(p, 1, 1, [0, 1, 2], strategy)
+    x = random_features(x_batch + (1, 2), 1, seed=1)
+    y = random_features(y_batch + (1, 2), 1, seed=2)
+    W = torch.randn(len(p), 2, generator=torch.Generator().manual_seed(3))
+    W = W.double()
+    assert new(x, y, W).shape == ref(x, y, W).shape
+    check(ref, new, (x, y, W))
+
+
 def test_self_strategy_needs_x():
     tp = AtomTP(paths(1, 1, [0]), 1, 1, [0], "self")
     x = random_features((E, 1, F), 1)
     with pytest.raises(ValueError, match="needs y to be x"):
         tp(x, x.clone(), torch.ones(1, F))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("Nz, table", [(1, False), (2, True)])
+def test_fused_atom_gpu(dtype, Nz, table):
+    # the Triton kernel against dense on the GPU, values and two derivatives, at
+    # a size where every program shape is used: blocks of atoms summed into one
+    # weight row without a table, atomics into table rows with one
+    pytest.importorskip("triton")
+    L, N, F = 3, 3000, 40
+    p = paths(L, L, list(range(L + 1)))
+    ref = AtomTP(p, L, L, list(range(L + 1)), "dense", Nz).cuda()
+    new = AtomTP(p, L, L, list(range(L + 1)), "fused", Nz, backend="triton").cuda()
+    g = torch.Generator().manual_seed(0)
+    shape = ((4,) if table else ()) + ((len(p), F) if Nz == 1 else (2, 2, len(p), F))
+    W = torch.randn(shape, generator=g).to("cuda", dtype).requires_grad_(True)
+    x = torch.randn(N, Nz, F, 16, generator=g).to("cuda", dtype).requires_grad_(True)
+    index = torch.randint(4, (N,), generator=g).cuda() if table else None
+    tol = dict(rtol=1e-4, atol=1e-3) if dtype == torch.float32 else {}
+
+    def outputs(tp):
+        out = tp(x, x, W, index)
+        grads = torch.autograd.grad(out.pow(2).sum(), (x, W), create_graph=True)
+        second = torch.autograd.grad(sum(t.sum() for t in grads), (x, W))
+
+        return (out, *grads, *second)
+
+    for a, b in zip(outputs(ref), outputs(new)):
+        torch.testing.assert_close(b, a, **tol)

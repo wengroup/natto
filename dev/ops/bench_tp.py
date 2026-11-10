@@ -10,6 +10,9 @@ Workloads
     reach the edge vectors, as forces do.
     ``atom``: ``AtomTP`` on N atoms as the self-product x (x) x, with one set of
     path weights or, with ``--table T``, a table of T sets indexed per atom.
+    ``message``: ``MessageTP`` on E edges between E / ``--degree`` atoms with
+    random senders and receivers: the edge TP of the sender features summed onto
+    the receivers, gathered and scattered around an edge strategy, or ``fused``.
 
 Steps
     ``forward``: under ``no_grad``.
@@ -40,7 +43,19 @@ import sys
 import harness  # dev/ops/harness.py, on the path when this script runs
 import torch
 
-from natto.ops import ATOM_STRATEGIES, EDGE_STRATEGIES, AtomTP, EdgeTP, Harmonics
+from natto.ops import (
+    ATOM_STRATEGIES,
+    EDGE_STRATEGIES,
+    MESSAGE_STRATEGIES,
+    AtomTP,
+    EdgeTP,
+    Harmonics,
+    MessageTP,
+)
+
+STRATEGIES = dict(
+    edge=EDGE_STRATEGIES, atom=ATOM_STRATEGIES, message=MESSAGE_STRATEGIES
+)
 
 DTYPES = {"float32": torch.float32, "float64": torch.float64}
 
@@ -59,17 +74,24 @@ def build(args, strategy: str) -> torch.nn.Module:
     p = paths(args.L, args.paths == "polar")
     L3 = list(range(args.L + 1))
     if args.tp == "edge":
-        return EdgeTP(p, args.L, args.L, L3, strategy, parity=args.Nz == 2)
+        return EdgeTP(p, args.L, args.L, L3, strategy, args.Nz == 2, args.backend)
+    if args.tp == "message":
+        return MessageTP(p, args.L, args.L, L3, strategy, args.Nz == 2, args.backend)
 
-    return AtomTP(p, args.L, args.L, L3, strategy, args.Nz)
+    return AtomTP(p, args.L, args.L, L3, strategy, args.Nz, args.backend)
 
 
 def inputs(args, device, dtype) -> dict:
     g = torch.Generator().manual_seed(args.seed)
     W = (args.L + 1) ** 2
     P = len(paths(args.L, args.paths == "polar"))
-    out = dict(x=torch.randn(args.rows, args.Nz, args.F, W, generator=g))
-    if args.tp == "edge":
+    atoms = num_atoms(args) if args.tp == "message" else args.rows
+    out = dict(x=torch.randn(atoms, args.Nz, args.F, W, generator=g))
+    if args.tp == "message":
+        out["sender"], out["receiver"] = torch.randint(
+            atoms, (2, args.rows), generator=g
+        )
+    if args.tp in ("edge", "message"):
         out.update(
             v=torch.randn(args.rows, 3, generator=g),
             W=torch.randn(args.rows, args.Nz, P, args.F, generator=g) * 0.5,
@@ -87,9 +109,13 @@ def inputs(args, device, dtype) -> dict:
     }
 
 
+def num_atoms(args) -> int:
+    return max(1, args.rows // args.degree)
+
+
 def differentiable(args) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """The inputs that derivatives reach: the features, then the path weights."""
-    return (("x", "v") if args.tp == "edge" else ("x",)), ("W",)
+    return (("x",) if args.tp == "atom" else ("x", "v")), ("W",)
 
 
 def forward_fn(args, tp, harmonics):
@@ -98,6 +124,15 @@ def forward_fn(args, tp, harmonics):
 
         def f(x, v, W):
             return tp(x, harmonics(torch.nn.functional.normalize(v, dim=-1)), W)
+
+        return f
+    if args.tp == "message":
+        atoms = num_atoms(args)
+
+        def f(x, v, W, sender, receiver):
+            y = harmonics(torch.nn.functional.normalize(v, dim=-1))
+
+            return tp(x, y, W, sender, receiver, atoms)
 
         return f
 
@@ -143,12 +178,12 @@ def make_step(f, data: dict, features, weights, step: str):
 
 
 def head(args, f, data: dict, rows: int) -> torch.Tensor:
-    """The TP on the first rows of the batch; atom weights are not per row."""
+    """The TP on the first rows of the batch: edges for a message TP, whose atoms
+    are all kept; atom weights are not per row."""
     features, weights = differentiable(args)
     names = features + weights
-    small = {
-        k: v if k == "W" and args.tp == "atom" else v[:rows] for k, v in data.items()
-    }
+    whole = {"W"} if args.tp == "atom" else {"x"} if args.tp == "message" else set()
+    small = {k: v if k in whole else v[:rows] for k, v in data.items()}
 
     return f(
         *(small[k] for k in names), **{k: v for k, v in small.items() if k not in names}
@@ -175,7 +210,7 @@ def persistent_mib(module: torch.nn.Module) -> float:
 
 def run_strategy(args, strategy, data, harmonics, ref, device, dtype, emit) -> bool:
     """Build, check against dense, then time each step; every outcome a record."""
-    base = dict(strategy=strategy)
+    base = dict(strategy=strategy, backend=args.backend)
     try:
         tp = build(args, strategy).to(device, dtype)
         f = forward_fn(args, tp, harmonics)
@@ -223,7 +258,7 @@ def main(argv=None) -> int:
     device = torch.device(args.device)
     dtype = DTYPES[args.dtype]
     torch.manual_seed(args.seed)
-    table = EDGE_STRATEGIES if args.tp == "edge" else ATOM_STRATEGIES
+    table = STRATEGIES[args.tp]
     strategies = list(table) if args.strategies == "all" else args.strategies.split(",")
     harmonics = Harmonics(args.L).to(device, dtype)
     common = dict(
@@ -234,6 +269,7 @@ def main(argv=None) -> int:
         paths=args.paths,
         table=args.table,
         rows=args.rows,
+        atoms=num_atoms(args) if args.tp == "message" else None,
         measurement=dict(
             warmup=args.warmup,
             repeats=args.repeats,
@@ -270,14 +306,18 @@ def main(argv=None) -> int:
 
 
 parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-parser.add_argument("--tp", default="edge", choices=["edge", "atom"])
+parser.add_argument("--tp", default="edge", choices=["edge", "atom", "message"])
 parser.add_argument("--L", type=int, default=2)
 parser.add_argument("--F", type=int, default=128)
 parser.add_argument("--Nz", type=int, default=1, choices=[1, 2])
 parser.add_argument("--paths", default="polar", choices=["all", "polar"])
 parser.add_argument("--table", type=int, default=0, help="rows of an atom weight table")
 parser.add_argument("--rows", type=int, default=32000, help="edges or atoms")
+parser.add_argument("--degree", type=int, default=32, help="message: edges per atom")
 parser.add_argument("--strategies", default="all")
+parser.add_argument(
+    "--backend", default="torch", choices=["torch", "triton"], help="where fused runs"
+)
 parser.add_argument("--steps", default="forward,backward,double")
 parser.add_argument("--dtype", default="float32", choices=sorted(DTYPES))
 parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")

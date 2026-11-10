@@ -31,7 +31,7 @@ def edge_counts(L: int, polar: bool) -> dict[str, tuple[str, str]]:
     tps = {s: EdgeTP(p, L, L, L3, s) for s in EDGE_STRATEGIES}
     expr = tps["dense"].expression
     c = _counts(expr)
-    frame = tps["edge_frame"].plan
+    frame = tps["edge_frame"].plan.sums
     M = frame.coefficients.exact("M", torch.zeros((), dtype=torch.float64))
     if frame.framed:
         rotate = sum((2 * ell + 1) ** 2 for ell in range(frame.L1 + 1))
@@ -46,6 +46,7 @@ def edge_counts(L: int, polar: bool) -> dict[str, tuple[str, str]]:
         "shared": str(c["products"] + c["terms"] + c["weights"]),
         "harmonic_first": _fmt(c["y_first_channel"] + c["weights"], c["terms"]),
         "edge_frame": _fmt(rotate + int((M != 0).sum()) + len(M), per_edge),
+        "fused": str(3 * c["terms"]),
     }
 
     return {s: (formula[s], _executed(tp.plan)) for s, tp in tps.items()}
@@ -63,6 +64,7 @@ def atom_counts(L: int, polar: bool) -> dict[str, tuple[str, str]]:
         "folded": str(c["products"] + _folded_terms(expr)),
         "self": str(s["products"] + s["terms"] + s["weights"]),
         "self_folded": str(s["products"] + _folded_terms(sym)),
+        "fused": str(3 * c["terms"]),
     }
 
     return {s: (formula[s], _executed(tp.plan)) for s, tp in tps.items()}

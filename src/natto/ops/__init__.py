@@ -1,5 +1,5 @@
-"""Batched PyTorch operations on compact features: harmonics, rotations and tensor
-products.
+"""Batched PyTorch operations on compact features: harmonics, rotations, tensor
+products and message passing.
 
 The exact coefficients come from `natto.compact` and `natto.expression`; this
 subpackage evaluates them on batches of features, with gradients. It needs PyTorch,
@@ -25,6 +25,7 @@ from natto.ops.buffers import (
 )
 from natto.ops.frame import CompactRotation, edge_frame
 from natto.ops.harmonics import Harmonics
+from natto.ops.message import MESSAGE_STRATEGIES, MessageTP
 from natto.ops.product import AtomTP, EdgeTP
 from natto.ops.strategies import ATOM_STRATEGIES, EDGE_STRATEGIES, GENERAL_STRATEGY
 
@@ -32,12 +33,14 @@ __all__ = [
     "ATOM_STRATEGIES",
     "EDGE_STRATEGIES",
     "GENERAL_STRATEGY",
+    "MESSAGE_STRATEGIES",
     "AtomTP",
     "CompactRotation",
     "EdgeTP",
     "ExactBufferList",
     "ExactBuffers",
     "Harmonics",
+    "MessageTP",
     "coupling",
     "edge_frame",
     "harmonic",

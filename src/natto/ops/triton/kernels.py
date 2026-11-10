@@ -1,0 +1,125 @@
+"""The Triton kernel of `natto.ops.fused.Contraction`.
+
+One kernel evaluates dPhi/d(out) for any of the four slots. A program takes a
+block of channels and one event, or, when every event writes the same row (the
+weight gradient of an atom TP without a table), a block of events that it sums
+before writing. For each output component it loops over the terms of that
+component, reading the three other slots at the event's rows; slots without a
+channel axis have a channel stride of zero. Rows that several events write (the
+receivers and senders of a message, the rows of a weight table) are added with
+atomics, others stored.
+"""
+
+import torch
+import triton
+import triton.language as tl
+
+from natto.ops.fused import INDEX, SLOTS, Contraction, Rows, Slot, SlotName
+
+BLOCK_F = 32
+#: Events summed by one program when every event writes the same row
+SHARED_EVENTS = 64
+
+
+@triton.jit
+def _contract_kernel(
+    Out, A, B, C, rows_out, rows_a, rows_b, rows_c, idx_a, idx_b, idx_c, coef,
+    start, num_comp, num_events, F,
+    so_r, so_f, so_k, sa_r, sa_f, sa_k, sb_r, sb_f, sb_k, sc_r, sc_f, sc_k,
+    OUT_CHANNEL: tl.constexpr, ATOMIC: tl.constexpr, EVENTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):  # fmt: skip
+    """Out[r_out, f, o] (+)= sum_events sum_n k A[r_a, f, ia] B[r_b, f, ib] C[r_c, f, ic]
+    over the terms n of component o; without OUT_CHANNEL, summed over f too."""
+    e0 = tl.program_id(0) * EVENTS
+    e1 = tl.minimum(e0 + EVENTS, num_events)
+    r_out = tl.load(rows_out + e0).to(tl.int64)  # the same for every event here
+    if OUT_CHANNEL:
+        f = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        f_blocks = 1
+    else:
+        f = tl.arange(0, BLOCK)
+        f_blocks = tl.cdiv(F, BLOCK)
+    for o in range(num_comp):
+        lo = tl.load(start + o)
+        hi = tl.load(start + o + 1)
+        acc = tl.zeros([BLOCK], dtype=Out.dtype.element_ty)
+        for fb in range(f_blocks):
+            ff = f + fb * BLOCK
+            mask = ff < F
+            for ev in range(e0, e1):
+                a_base = A + tl.load(rows_a + ev).to(tl.int64) * sa_r + ff * sa_f
+                b_base = B + tl.load(rows_b + ev).to(tl.int64) * sb_r + ff * sb_f
+                c_base = C + tl.load(rows_c + ev).to(tl.int64) * sc_r + ff * sc_f
+                for n in range(lo, hi):
+                    ia = tl.load(idx_a + n)
+                    ib = tl.load(idx_b + n)
+                    ic = tl.load(idx_c + n)
+                    va = tl.load(a_base + ia * sa_k, mask=mask, other=0.0)
+                    vb = tl.load(b_base + ib * sb_k, mask=mask, other=0.0)
+                    vc = tl.load(c_base + ic * sc_k, mask=mask, other=0.0)
+                    acc += tl.load(coef + n) * va * vb * vc
+        if hi > lo:
+            if OUT_CHANNEL:
+                target = Out + r_out * so_r + f * so_f + o * so_k
+                if ATOMIC:
+                    tl.atomic_add(target, acc, mask=f < F)
+                else:
+                    tl.store(target, acc, mask=f < F)
+            else:
+                target = Out + r_out * so_r + o * so_k
+                if ATOMIC:
+                    tl.atomic_add(target, tl.sum(acc))
+                else:
+                    tl.store(target, tl.sum(acc))
+
+
+def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
+    """dPhi/d(out) on the GPU; the arguments of `natto.ops.fused._contract_torch`."""
+    table, slots = op.table, op.slots
+    inputs = [s for s in SLOTS if s != out]
+    like = tensors[inputs[0]]
+    num_channels = max(t.shape[1] for s, t in tensors.items() if slots[s].channel)
+    output_width = table.sizes[INDEX[out]]
+    result = like.new_zeros(op.output_shape(out, num_channels))
+    if not op.num_events or not len(table):
+        return result
+
+    def row_map(slot: Slot) -> torch.Tensor:
+        if slot.rows is Rows.IDENTITY:
+            return torch.arange(op.num_events, device=like.device)
+        if slot.rows is Rows.SINGLE:
+            return torch.zeros(op.num_events, dtype=torch.long, device=like.device)
+
+        return slot.rows.contiguous()
+
+    rows = {s: row_map(slots[s]) for s in SLOTS}
+    order = getattr(table, f"order_{INDEX[out]}")
+    index = {s: getattr(table, INDEX[s])[order].contiguous() for s in inputs}
+    coef = table.exact("coef", like)[order].contiguous()
+    start = getattr(table, f"start_{INDEX[out]}")
+
+    def strides(s, t):
+        if slots[s].channel:
+            return t.stride(0), t.stride(1), t.stride(2)
+
+        return t.stride(0), 0, t.stride(1)
+
+    # the mappings are as the caller declares them, never read back from the GPU:
+    # rows that several events may write take atomics; when every event writes
+    # one row, a program first sums a block of events
+    out_rows = slots[out].rows
+    block = SHARED_EVENTS if out_rows is Rows.SINGLE else 1
+    channel_blocks = triton.cdiv(num_channels, BLOCK_F) if slots[out].channel else 1
+    grid = (triton.cdiv(op.num_events, block), channel_blocks)
+    a, b, c = (tensors[s] for s in inputs)
+    _contract_kernel[grid](
+        result, a, b, c, rows[out], rows[inputs[0]], rows[inputs[1]], rows[inputs[2]],
+        index[inputs[0]], index[inputs[1]], index[inputs[2]], coef, start,
+        output_width, op.num_events, num_channels, *strides(out, result),
+        *strides(inputs[0], a), *strides(inputs[1], b), *strides(inputs[2], c),
+        OUT_CHANNEL=slots[out].channel, ATOMIC=out_rows is not Rows.IDENTITY,
+        EVENTS=block, BLOCK=BLOCK_F,
+    )  # fmt: skip
+
+    return result

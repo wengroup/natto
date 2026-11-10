@@ -1,0 +1,313 @@
+r"""Fused evaluation of a weighted tensor product as one four-way contraction.
+
+A weighted TP over a set of events (the edges of a graph, or the atoms) is the
+derivative of the scalar
+
+    Phi(g, x, w, y) = \sum_events \sum_terms k g[r_g, f, a] x[r_x, f, b]
+                      w[r_w, f, q] y[r_y, f, c],
+
+where each of the four tensors has rows, an optional channel axis f and its own
+component index, and each event reads one row of each: the receiver and sender
+atoms and the edge, for a message, or the atom and its weight-table row, for an
+atom TP. The terms (q, a, b, c, k) are the nonzero coefficients of the TP with the
+sectors folded in. The TP output is dPhi/dg, and its derivatives are again
+derivatives of Phi: the derivative of dPhi/ds in t, applied to an upstream
+gradient u, is dPhi/dt with u in place of s. So one operation, ``contract``,
+gives the output, its gradients and every higher derivative, which is what force
+training needs. Nothing per event is kept between the products of one term: no
+gathered features, messages or per-edge partial sums are formed.
+
+Backends: PyTorch, in chunks of events, and a Triton kernel
+(`natto.ops.triton`) for CUDA tensors; an operator chooses its backend once, when
+it is built (`select_backend`).
+"""
+
+import dataclasses
+import enum
+import typing
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from natto.ops.buffers import ExactBuffers
+
+SlotName = typing.Literal["g", "x", "w", "y"]
+#: The four tensors and the component index each one reads
+SLOTS: tuple[SlotName, ...] = ("g", "x", "w", "y")
+INDEX: dict[SlotName, str] = dict(g="a", x="b", w="q", y="c")
+
+
+class Rows(enum.Enum):
+    """Row mappings known without reading any index: event n reads row n
+    (``IDENTITY``), or every event reads row 0 (``SINGLE``)."""
+
+    IDENTITY = enum.auto()
+    SINGLE = enum.auto()
+
+
+#: How the events map to the rows of a slot: one of ``Rows``, or the row of each
+#: event, a long tensor of shape (num_events,), in general
+RowMap = Rows | Tensor
+
+
+@dataclasses.dataclass(frozen=True)
+class Slot:
+    """How the events read one of the four tensors.
+
+    Attributes:
+        rows: The row mapping. It is declared, never inspected: a slot that is
+            written takes plain stores under ``IDENTITY``, a sum over the events
+            under ``SINGLE`` and accumulation under an index tensor.
+        num_rows: The number of rows.
+        channel: Whether the tensor has a channel axis: (rows, F, components)
+            rather than (rows, components).
+    """
+
+    rows: RowMap
+    num_rows: int
+    channel: bool = True
+
+
+class Backend(typing.Protocol):
+    """Where contractions run; chosen once, when an operator is built, by
+    `select_backend`. The result does not depend on it."""
+
+    name: str
+
+    def contract(self, op: "Contraction", out: SlotName, tensors: dict) -> Tensor:
+        """dPhi/d(out) from the other three slots, see `Contraction.__call__`."""
+        ...
+
+
+class TorchBackend:
+    """PyTorch operations, in chunks of events.
+
+    Args:
+        chunk: The target number of (event, channel, term) products per step. A
+            step takes whole events, at least one, so a step exceeds the target
+            when channels x terms > chunk. Not a peak-memory bound: a few
+            temporaries of that size coexist.
+    """
+
+    name = "torch"
+
+    def __init__(self, chunk: int = 2**24):
+        if chunk < 1:
+            raise ValueError(f"chunk must be positive; got {chunk}")
+        self.chunk = chunk
+
+    def contract(self, op: "Contraction", out: SlotName, tensors: dict) -> Tensor:
+        return _contract_torch(op, out, tensors, self.chunk)
+
+
+class TritonBackend:
+    """The Triton kernel (`natto.ops.triton`), for CUDA tensors only.
+
+    Raises:
+        RuntimeError: If Triton is not installed.
+    """
+
+    name = "triton"
+
+    def __init__(self):
+        from natto.ops import triton as kernels
+
+        if not kernels.AVAILABLE:
+            raise RuntimeError(
+                "the triton backend needs Triton, which is not installed"
+            )
+
+    def contract(self, op: "Contraction", out: SlotName, tensors: dict) -> Tensor:
+        # the device is known only now: modules are often built on the CPU
+        if not next(iter(tensors.values())).is_cuda:
+            raise RuntimeError(
+                "the triton backend needs CUDA tensors; use backend='torch' on the CPU"
+            )
+        from natto.ops import triton as kernels
+
+        return kernels.contract(op, out, tensors)
+
+
+def select_backend(backend: str = "torch", chunk: int = 2**24) -> Backend:
+    """The backend of an operator, chosen when it is built.
+
+    Args:
+        backend: ``torch``, or ``triton``, which needs Triton and, on every call,
+            CUDA tensors.
+        chunk: For ``torch``, see `TorchBackend`.
+
+    Returns:
+        A `TorchBackend` or a `TritonBackend`.
+
+    Raises:
+        ValueError: For an unknown backend.
+        RuntimeError: For ``triton`` without Triton installed.
+    """
+    if backend == "torch":
+        return TorchBackend(chunk)
+    if backend == "triton":
+        return TritonBackend()
+    raise ValueError(f"backend must be torch or triton; got {backend!r}")
+
+
+class TermTable(ExactBuffers):
+    """The nonzero terms (q, a, b, c, k) of a contraction.
+
+    ``sizes`` holds the range of each index. Each contraction reads the terms
+    grouped by the index it writes: ``order_<i>`` sorts them by index i and
+    ``start_<i>`` holds the offset of each value of i.
+
+    Args:
+        terms: (q, a, b, c, coefficient) of each term; terms with the same indices
+            add up.
+        sizes: The range of q, a, b and c.
+    """
+
+    def __init__(self, terms: list[tuple], sizes: dict[str, int]):
+        super().__init__()
+        self.sizes = dict(sizes)
+        merged: dict[tuple, float] = {}
+        for *index, k in terms:
+            merged[tuple(index)] = merged.get(tuple(index), 0.0) + k
+        merged = {i: k for i, k in merged.items() if k != 0.0}
+        indices = np.array(list(merged), dtype=np.int64).reshape(-1, 4)
+        self.register_exact("coef", np.array(list(merged.values()), dtype=float))
+        for column, key in enumerate("qabc"):
+            values = indices[:, column]
+            order = np.argsort(values, kind="stable")
+            start = np.concatenate(
+                [[0], np.cumsum(np.bincount(values, minlength=sizes[key]))]
+            )
+            self.register_buffer(key, torch.from_numpy(values), persistent=False)
+            self.register_buffer(f"order_{key}", torch.from_numpy(order), False)
+            self.register_buffer(f"start_{key}", torch.from_numpy(start), False)
+
+    def __len__(self) -> int:
+        return len(self.coef)
+
+
+class Contraction:
+    """One evaluation of Phi: the terms, and how the events read the tensors.
+
+    Args:
+        table: The terms.
+        num_events: Number of events.
+        slots: How the events read each of the four tensors.
+        backend: Where it runs.
+    """
+
+    def __init__(
+        self,
+        table: TermTable,
+        num_events: int,
+        slots: dict[SlotName, Slot],
+        backend: Backend,
+    ):
+        self.table, self.num_events = table, num_events
+        self.slots, self.backend = slots, backend
+
+    def __call__(self, out: SlotName, **tensors: Tensor) -> Tensor:
+        """dPhi/d(out), differentiable to any order.
+
+        Args:
+            out: The slot to differentiate by.
+            tensors: The other three slots: (rows, F, components) with a channel
+                axis, (rows, components) without.
+
+        Returns:
+            Shaped as the ``out`` slot.
+        """
+        inputs = [tensors[s] for s in SLOTS if s != out]
+
+        return _Contract.apply(self, out, *inputs)
+
+    def output_shape(self, out: SlotName, num_channels: int) -> tuple[int, ...]:
+        slot, width = self.slots[out], self.table.sizes[INDEX[out]]
+        if slot.channel:
+            return (slot.num_rows, num_channels, width)
+
+        return (slot.num_rows, width)
+
+
+class _Contract(torch.autograd.Function):
+    """dPhi/d(out) from the other three slots, with derivatives of the same form."""
+
+    @staticmethod
+    def forward(ctx, op: Contraction, out: SlotName, *inputs: Tensor) -> Tensor:
+        ctx.op, ctx.out = op, out
+        ctx.save_for_backward(*inputs)
+        tensors = dict(zip([s for s in SLOTS if s != out], inputs))
+
+        return op.backend.contract(op, out, tensors)
+
+    @staticmethod
+    def backward(ctx, grad: Tensor):
+        op, out = ctx.op, ctx.out
+        slots = [s for s in SLOTS if s != out]
+        tensors = dict(zip(slots, ctx.saved_tensors), **{out: grad})
+        grads = []
+        for n, s in enumerate(slots):
+            if ctx.needs_input_grad[2 + n]:
+                grads.append(op(s, **{t: tensors[t] for t in SLOTS if t != s}))
+            else:
+                grads.append(None)
+
+        return None, None, *grads
+
+
+def _contract_torch(
+    op: Contraction, out: SlotName, tensors: dict, chunk: int
+) -> Tensor:
+    """Per chunk of events, every term's product at once, then summed by index."""
+    table = op.table
+    num_channels = max(t.shape[1] for s, t in tensors.items() if op.slots[s].channel)
+    like = next(iter(tensors.values()))
+    result = like.new_zeros(op.output_shape(out, num_channels))
+    if not op.num_events or not len(table):
+        return result
+    coef = table.exact("coef", like)
+    target = getattr(table, INDEX[out])
+    output_width = table.sizes[INDEX[out]]
+    step = max(1, chunk // (num_channels * len(table)))
+    for start in range(0, op.num_events, step):
+        events = slice(start, min(start + step, op.num_events))
+        P = coef
+        for s, t in tensors.items():
+            P = P * _gather(op.slots[s], INDEX[s], table, t, events)  # (n, F|1, terms)
+        if not op.slots[out].channel:
+            P = P.sum(1)
+        part = P.new_zeros(P.shape[:-1] + (output_width,)).index_add_(-1, target, P)
+        rows = op.slots[out].rows
+        if rows is Rows.IDENTITY:
+            result[events] += part
+        elif rows is Rows.SINGLE:
+            result[0] += part.sum(0)
+        else:
+            result.index_add_(0, rows[events], part)
+
+    return result
+
+
+def _gather(slot: Slot, key: str, table, t: Tensor, events: slice) -> Tensor:
+    """The values of one slot that each event and term reads: (n, F or 1, terms)."""
+    if slot.rows is Rows.IDENTITY:
+        t = t[events]
+    elif slot.rows is Rows.SINGLE:
+        t = t[:1]  # broadcast over the events
+    else:
+        t = t[slot.rows[events]]
+    index = getattr(table, key)
+
+    return t[..., index] if slot.channel else t[:, None, index]
+
+
+def broadcast_rows(shape: tuple, batch: tuple, device) -> RowMap:
+    """The row each event reads of a tensor with batch shape ``shape`` broadcast to
+    ``batch``, both flattened: ``IDENTITY`` if the shapes are equal."""
+    if tuple(shape) == tuple(batch):
+        return Rows.IDENTITY
+    n = int(np.prod(shape, dtype=np.int64))
+    rows = torch.arange(n, device=device).reshape(shape)
+
+    return rows.expand(batch).reshape(-1)

@@ -23,9 +23,16 @@ derivatives:
   forward pass, and the weights cost nothing per row. Terms of different paths
   with the same output component and product become one.
 - ``self_folded`` (atom TP, x = y): ``folded`` on the symmetrized terms.
+- ``fused``: every term, sectors included, evaluated per edge or atom as one
+  contraction (`natto.ops.fused_plans`), with no partial sums or products kept
+  between terms; on CUDA with Triton, one kernel per derivative.
 
 Different hardware may favor different strategies, so each is a separate plan
-selected by name.
+selected by name. A plan is what ``EdgeTP`` or ``AtomTP`` calls (`EdgePlan`,
+`AtomPlan`). Most strategies are partial-sum implementations (`_PartialSums`):
+weighted sums of products per (path, output component), then assigned to the
+outputs; `_EdgeSums` and `_AtomSums` adapt them to the plan interfaces. The fused
+plans and the self-product plan implement the interfaces directly.
 """
 
 import math
@@ -38,6 +45,8 @@ from torch import Tensor, nn
 from natto.expression import TPExpression, align_x, share, symmetrize
 from natto.ops.buffers import ExactBuffers, coupling, rank_slice, width
 from natto.ops.frame import EDGE_FRAME_MULTIPLICATIONS, CompactRotation, edge_frame
+from natto.ops.fused import Backend
+from natto.ops.fused_plans import FusedAtom, FusedEdge
 
 
 class EdgeContext(typing.NamedTuple):
@@ -54,20 +63,58 @@ class EdgeContext(typing.NamedTuple):
     D_inv: list[Tensor] | None = None
 
 
-class _Plan(nn.Module):
-    """An evaluation strategy of one TP: weighted partial sums, then the outputs.
+class EdgePlan(typing.Protocol):
+    """What ``EdgeTP`` calls: ``forward(x, y, W)`` with the arguments and output
+    of `natto.ops.EdgeTP`, and ``multiplications``, as in `_PartialSums`."""
+
+    def __call__(self, x: Tensor, y: Tensor, W: Tensor) -> Tensor: ...
+
+    def multiplications(self) -> dict[str, int]: ...
+
+
+class AtomPlan(typing.Protocol):
+    """What ``AtomTP`` calls: ``forward(x, y, W, index)`` with the arguments and
+    output of `natto.ops.AtomTP`, and ``multiplications``, as in `_PartialSums`. A
+    plan with ``requires_identical_inputs`` takes y = x only."""
+
+    requires_identical_inputs: bool
+
+    def __call__(
+        self, x: Tensor, y: Tensor, W: Tensor, index: Tensor | None
+    ) -> Tensor: ...
+
+    def multiplications(self) -> dict[str, int]: ...
+
+
+class EdgePlanFactory(typing.Protocol):
+    """Builds an `EdgePlan` from the terms, the output weights, the sector routing
+    and the backend."""
+
+    def __call__(
+        self, expr: TPExpression, L3: list[int], parity: bool, backend: Backend
+    ) -> EdgePlan: ...
+
+
+class AtomPlanFactory(typing.Protocol):
+    """Builds an `AtomPlan` from the terms, the output weights, the number of
+    sectors and the backend."""
+
+    def __call__(
+        self, expr: TPExpression, L3: list[int], Nz: int, backend: Backend
+    ) -> AtomPlan: ...
+
+
+class _PartialSums(nn.Module):
+    """A TP evaluated as weighted partial sums, then assigned to the outputs.
 
     Subclasses provide ``row_path``, the path of each of the K partial sums, and
     either ``coefficients``, an :class:`ExactBuffers` with ``A``, which assigns the
-    partial sums to the output components, or their own ``combine``. ``partial(x, y, W, index)`` takes x, y broadcast to
-    (..., S, F, W1|W2) and path weights W (..., S, P, F), or a table (T, ..., P, F)
-    that ``index`` selects per batch row, and returns the weighted partial sums
-    (..., S, F, K). A plan with ``requires_identical_inputs`` takes y = x only.
-    ``AtomTP`` calls ``weighted`` (one sector) or ``sectors`` (two).
-    ``EdgeTP`` calls ``prepare`` once per batch row, then ``edge_partial`` and ``finish``.
+    partial sums to the output components, or their own ``combine``.
+    ``partial(x, y, W, index)`` takes x, y broadcast to (..., S, F, W1|W2) and path
+    weights W (..., S, P, F), or a table (T, ..., P, F) that ``index`` selects per
+    batch row, and returns the weighted partial sums (..., S, F, K). An edge TP
+    calls ``prepare`` once per batch row, then ``edge_partial`` and ``finish``.
     """
-
-    requires_identical_inputs = False
 
     def partial(self, x: Tensor, y: Tensor, W: Tensor, index=None) -> Tensor:
         raise NotImplementedError
@@ -75,17 +122,6 @@ class _Plan(nn.Module):
     def combine(self, S: Tensor) -> Tensor:
         """Partial sums (..., F, K) to the output components."""
         return S @ self.coefficients.exact("A", S)
-
-    def weighted(self, x: Tensor, y: Tensor, W: Tensor, index=None) -> Tensor:
-        """One sector: x, y (..., 1, F, W), W (T?, P, F)."""
-        return self.combine(self.partial(x, y, W.unsqueeze(-3), index))
-
-    def sectors(self, x: Tensor, y: Tensor, W: Tensor, index, S_z2: Tensor) -> Tensor:
-        """Two sectors: x, y (..., 2, F, W), W (T?, e, f, P, F), d = e XOR f."""
-        S = self.partial(x[..., :, None, :, :], y[..., None, :, :, :], W, index)
-        S = torch.einsum("def, ...efFk -> ...dFk", S_z2.to(S), S)
-
-        return self.combine(S)
 
     def prepare(self, y: Tensor) -> EdgeContext:
         return EdgeContext(y)
@@ -114,7 +150,7 @@ class _Plan(nn.Module):
         return math.prod(self.coefficients.exact("A", torch.zeros(())).shape)
 
 
-class _DensePlan(_Plan):
+class _DensePlan(_PartialSums):
     """The reference: one zero-padded coupling block per output weight.
 
     The block of output weight l3 holds the compact couplings of its Np paths at
@@ -204,7 +240,7 @@ class _DensePlan(_Plan):
         return torch.cat(out, dim=-1)
 
 
-class _ProductPlan(_Plan):
+class _ProductPlan(_PartialSums):
     """Each distinct product once, one row per nonzero (path, output) sum."""
 
     def __init__(self, expr: TPExpression, L3: list[int], channel_y: bool = False):
@@ -246,7 +282,7 @@ class _ProductPlan(_Plan):
         return dict(channel=channel, row=0, forward=0)
 
 
-class _FoldedPlan(_Plan):
+class _FoldedPlan(_PartialSums):
     """Path weights folded into the coefficients once, before the per-row work.
 
     The weights of an ``AtomTP`` are shared by all batch rows, or by those with the same table
@@ -302,28 +338,42 @@ class _FoldedPlan(_Plan):
         return dict(channel=channel, row=0, forward=entries * paths)
 
 
-class _SelfProductPlan(_Plan):
-    """A plan on the symmetrized terms where the two factors are one tensor.
+class _SelfProductPlan(nn.Module):
+    """An atom plan on the symmetrized terms, where the two factors are one tensor.
 
     With two sectors, x_e (x) x_f is a self-product only for e = f, which gives
     output sector 0; the products of x_0 and x_1, which give sector 1, keep all
     their terms.
+
+    Args:
+        sums: The partial-sum implementation, built from (expression, L3).
+        expr: The exact terms.
+        L3: The output weights.
+        Nz: Number of sectors, 1 or 2.
     """
 
     requires_identical_inputs = True
 
-    def __init__(self, plan, expr: TPExpression, L3: list[int], Nz: int):
+    def __init__(
+        self,
+        sums: typing.Callable[[TPExpression, list[int]], "_PartialSums"],
+        expr: TPExpression,
+        L3: list[int],
+        Nz: int,
+    ):
         super().__init__()
-        self.symmetric = plan(symmetrize(expr), L3)
+        self.Nz = Nz
+        self.symmetric = sums(symmetrize(expr), L3)
         # the cross-sector products of two sectors are not self-products
-        self.general = plan(expr, L3) if Nz == 2 else None
+        self.general = sums(expr, L3) if Nz == 2 else None
 
-    def weighted(self, x: Tensor, y: Tensor, W: Tensor, index=None) -> Tensor:
-        return self.symmetric.weighted(x, x, W, index)
-
-    def sectors(self, x: Tensor, y: Tensor, W: Tensor, index, S_z2: Tensor) -> Tensor:
-        # S_z2 routes e XOR f to d: output 0 sums x_e (x) x_e, output 1 the cross terms
+    def forward(
+        self, x: Tensor, y: Tensor, W: Tensor, index: Tensor | None = None
+    ) -> Tensor:
         sym, gen = self.symmetric, self.general
+        if self.Nz == 1:
+            return sym.combine(sym.partial(x, x, W.unsqueeze(-3), index))
+        # output 0 sums x_e (x) x_e, output 1 the cross terms
         Wd = W.diagonal(dim1=-4, dim2=-3).movedim(-1, -3)  # (T?, e, P, F)
         same = sym.combine(sym.partial(x, x, Wd, index).sum(-3, keepdim=True))
         x0, x1 = x[..., :1, :, :], x[..., 1:, :, :]
@@ -337,7 +387,7 @@ class _SelfProductPlan(_Plan):
         return self.symmetric.multiplications()
 
 
-class _HarmonicFirstPlan(_Plan):
+class _HarmonicFirstPlan(_PartialSums):
     """y contracted first, once per edge, then applied to x per channel."""
 
     def __init__(self, expr: TPExpression, L3: list[int]):
@@ -378,7 +428,7 @@ class _HarmonicFirstPlan(_Plan):
         return dict(channel=channel, row=pairs * W2, forward=0)
 
 
-class _EdgeFramePlan(_Plan):
+class _EdgeFramePlan(_PartialSums):
     """The edge TP in the frame where the edge direction is x.
 
     y must be the harmonics h(n) of the edge direction n, whose weight-1 part is n.
@@ -536,35 +586,175 @@ def _gather(W: Tensor, index: Tensor | None) -> Tensor:
     return W if index is None else W[index]
 
 
-def _atom_product_plan(expr: TPExpression, L3: list[int], Nz: int = 1) -> _ProductPlan:
-    return _ProductPlan(expr, L3, channel_y=True)
+class _EdgeSums(nn.Module):
+    """An edge plan from partial sums, with the sector routing of ``parity``.
+
+    Args:
+        sums: The partial-sum implementation.
+        expr: The exact terms, for the l2 of each path.
+        parity: Route sectors by the parity of l2, as in `natto.ops.EdgeTP`.
+    """
+
+    def __init__(self, sums: _PartialSums, expr: TPExpression, parity: bool):
+        super().__init__()
+        self.sums, self.parity = sums, parity
+        if parity:
+            l2 = torch.tensor([l2 for _, l2, _ in expr.paths])
+            odd = (l2[sums.row_path] % 2).bool()
+            self.register_buffer("odd_rows", odd, persistent=False)
+
+    def forward(self, x: Tensor, y: Tensor, W: Tensor) -> Tensor:
+        # the batch shape is that of x, y and W broadcast, whether or not a strategy
+        # reads y: x carries it into every plan (a view, no copy)
+        batch = torch.broadcast_shapes(x.shape[:-3], y.shape[:-1], W.shape[:-3])
+        x = x.expand(*batch, *x.shape[-3:])
+        ctx = self.sums.prepare(y)
+        S = self.sums.edge_partial(x, ctx, W)  # (..., S, F, rows)
+        if self.parity:
+            if S.shape[-3] == 2:  # rows of odd l2 move to the other sector
+                S = torch.where(self.odd_rows, S.flip(-3), S)
+            else:
+                zero = torch.zeros_like(S)
+                S = torch.cat(
+                    [
+                        torch.where(self.odd_rows, zero, S),
+                        torch.where(self.odd_rows, S, zero),
+                    ],
+                    dim=-3,
+                )
+
+        return self.sums.finish(S, ctx)
+
+    def multiplications(self) -> dict[str, int]:
+        return self.sums.multiplications()
 
 
-def _atom_dense_plan(expr: TPExpression, L3: list[int], Nz: int = 1) -> _DensePlan:
-    return _DensePlan(expr, L3, channel_y=True)
+class _AtomSums(nn.Module):
+    """An atom plan from partial sums: output sector d sums the products of
+    sectors e and f with e XOR f = d.
+
+    Args:
+        sums: The partial-sum implementation.
+        Nz: Number of sectors, 1 or 2.
+    """
+
+    requires_identical_inputs = False
+
+    def __init__(self, sums: _PartialSums, Nz: int):
+        super().__init__()
+        self.sums, self.Nz = sums, Nz
+        if Nz == 2:
+            # S_z2[d, e, f] = 1 if e XOR f == d
+            S = torch.tensor([[[1.0, 0.0], [0.0, 1.0]], [[0.0, 1.0], [1.0, 0.0]]])
+            self.register_buffer("S_z2", S, persistent=False)
+
+    def forward(
+        self, x: Tensor, y: Tensor, W: Tensor, index: Tensor | None = None
+    ) -> Tensor:
+        sums = self.sums
+        if self.Nz == 1:  # x, y (..., 1, F, W), W (T?, P, F)
+            return sums.combine(sums.partial(x, y, W.unsqueeze(-3), index))
+        # x, y (..., 2, F, W), W (T?, e, f, P, F)
+        S = sums.partial(x[..., :, None, :, :], y[..., None, :, :, :], W, index)
+        S = torch.einsum("def, ...efFk -> ...dFk", self.S_z2.to(S), S)
+
+        return sums.combine(S)
+
+    def multiplications(self) -> dict[str, int]:
+        return self.sums.multiplications()
 
 
-def _atom_folded_plan(expr: TPExpression, L3: list[int], Nz: int = 1) -> _FoldedPlan:
-    return _FoldedPlan(expr, L3)
+#: A partial-sum implementation built from the terms and the output weights
+_SumsFactory = typing.Callable[[TPExpression, list[int]], _PartialSums]
 
 
-#: Edge TP strategies by name, each building its plan
-EDGE_STRATEGIES = {
-    "dense": _DensePlan,
-    "shared": _ProductPlan,
-    "harmonic_first": _HarmonicFirstPlan,
-    "edge_frame": _EdgeFramePlan,
+def _edge(sums: _SumsFactory) -> EdgePlanFactory:
+    """An edge strategy from a partial-sum implementation."""
+
+    def build(
+        expr: TPExpression, L3: list[int], parity: bool, backend: Backend
+    ) -> EdgePlan:
+        return _EdgeSums(sums(expr, L3), expr, parity)
+
+    return build
+
+
+def _atom(sums: _SumsFactory) -> AtomPlanFactory:
+    """An atom strategy from a partial-sum implementation."""
+
+    def build(expr: TPExpression, L3: list[int], Nz: int, backend: Backend) -> AtomPlan:
+        return _AtomSums(sums(expr, L3), Nz)
+
+    return build
+
+
+def _self(sums: _SumsFactory) -> AtomPlanFactory:
+    """A self-product atom strategy, see `_SelfProductPlan`."""
+
+    def build(expr: TPExpression, L3: list[int], Nz: int, backend: Backend) -> AtomPlan:
+        return _SelfProductPlan(sums, expr, L3, Nz)
+
+    return build
+
+
+def _channel_y(sums: type[_PartialSums]) -> _SumsFactory:
+    """The partial sums of an atom TP, where y has channels."""
+    return lambda expr, L3: sums(expr, L3, channel_y=True)
+
+
+#: Edge TP strategies by name
+EDGE_STRATEGIES: dict[str, EdgePlanFactory] = {
+    "dense": _edge(_DensePlan),
+    "shared": _edge(_ProductPlan),
+    "harmonic_first": _edge(_HarmonicFirstPlan),
+    "edge_frame": _edge(_EdgeFramePlan),
+    "fused": FusedEdge,
 }
 
-#: Atom TP strategies by name, each building its plan from the expression, the
-#: output weights and the number of sectors
-ATOM_STRATEGIES = {
-    "dense": _atom_dense_plan,
-    "shared": _atom_product_plan,
-    "folded": _atom_folded_plan,
-    "self": lambda expr, L3, Nz=1: _SelfProductPlan(_atom_product_plan, expr, L3, Nz),
-    "self_folded": lambda expr, L3, Nz=1: _SelfProductPlan(_FoldedPlan, expr, L3, Nz),
+#: Atom TP strategies by name
+ATOM_STRATEGIES: dict[str, AtomPlanFactory] = {
+    "dense": _atom(_channel_y(_DensePlan)),
+    "shared": _atom(_channel_y(_ProductPlan)),
+    "folded": _atom(_FoldedPlan),
+    "self": _self(_channel_y(_ProductPlan)),
+    "self_folded": _self(_FoldedPlan),
+    "fused": FusedAtom,
 }
+
+
+def edge_plan(
+    strategy: str, expr: TPExpression, L3: list[int], parity: bool, backend: Backend
+) -> EdgePlan:
+    """The plan of an edge TP by strategy name, see `natto.ops.EdgeTP`.
+
+    Raises:
+        ValueError: For a strategy not in ``EDGE_STRATEGIES``.
+    """
+    return _lookup(EDGE_STRATEGIES, strategy)(expr, list(L3), parity, backend)
+
+
+def atom_plan(
+    strategy: str, expr: TPExpression, L3: list[int], Nz: int, backend: Backend
+) -> AtomPlan:
+    """The plan of an atom TP by strategy name, see `natto.ops.AtomTP`.
+
+    Raises:
+        ValueError: For a strategy not in ``ATOM_STRATEGIES``.
+    """
+    return _lookup(ATOM_STRATEGIES, strategy)(expr, list(L3), Nz, backend)
+
+
+_Factory = typing.TypeVar("_Factory")
+
+
+def _lookup(strategies: dict[str, _Factory], strategy: str) -> _Factory:
+    if strategy not in strategies:
+        raise ValueError(
+            f"strategy must be one of {tuple(strategies)}; got {strategy!r}"
+        )
+
+    return strategies[strategy]
+
 
 #: The general counterpart of each atom strategy, for products that are not x (x) x
 GENERAL_STRATEGY = {
@@ -573,4 +763,5 @@ GENERAL_STRATEGY = {
     "folded": "folded",
     "self": "shared",
     "self_folded": "folded",
+    "fused": "fused",
 }

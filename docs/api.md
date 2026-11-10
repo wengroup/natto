@@ -81,10 +81,14 @@ Z2 grading where sector 1 is odd), F channels, and the compact layout.
 | `Harmonics(L)` | module: unit vectors `(..., 3)` to compact harmonics `(..., (L + 1)^2)` |
 | `CompactRotation(L)` | module: rotations `(..., 3, 3)` to `D_l(Q)`, `l = 0, ..., L`, by one recurrence |
 | `edge_frame(n)` | a smooth rotation `Q` with `Q n = x` for each unit vector `n`, on two charts |
-| `EdgeTP(paths, L1, L2, L3, strategy="dense", parity=False)` | module: `forward(x, y, W)`, x `(..., S, F, W1)`, y `(..., W2)` without channels, path weights `W (..., S or 1, P, F)`; with `parity`, path p routes sector e to e XOR (l2 mod 2) |
-| `AtomTP(paths, L1, L2, L3, strategy="dense", Nz=1)` | module: `forward(x, y, W, index=None)`, x and y `(..., Nz, F, W)`, `W (P, F)` or `(2, 2, P, F)`, or a table of them that `index` selects per row |
-| `EDGE_STRATEGIES`, `ATOM_STRATEGIES` | the evaluation strategies by name: `dense`, `shared`, `harmonic_first`, `edge_frame`; `dense`, `shared`, `folded`, `self`, `self_folded` |
+| `EdgeTP(paths, L1, L2, L3, strategy="dense", parity=False, backend="torch", chunk=2**24)` | module: `forward(x, y, W)`, x `(..., S, F, W1)`, y `(..., W2)` without channels, path weights `W (..., S or 1, P, F)`; with `parity`, path p routes sector e to e XOR (l2 mod 2) |
+| `AtomTP(paths, L1, L2, L3, strategy="dense", Nz=1, backend="torch", chunk=2**24)` | module: `forward(x, y, W, index=None)`, x and y `(..., Nz, F, W)`, `W (P, F)` or `(2, 2, P, F)`, or a table of them that `index` selects per row |
+| `EDGE_STRATEGIES`, `ATOM_STRATEGIES` | the evaluation strategies by name: `dense`, `shared`, `harmonic_first`, `edge_frame`, `fused`; `dense`, `shared`, `folded`, `self`, `self_folded`, `fused` |
 | `GENERAL_STRATEGY` | for each atom strategy, the one to use when y is not x |
+| `MessageTP(paths, L1, L2, L3, strategy="dense", parity=False, backend="torch", chunk=2**24)` | module: `forward(x, y, W, sender, receiver, num_receivers)`, the edge TP of the sender features `x[sender]` summed onto receivers; `strategy` is an edge strategy: `fused` forms neither the gathered features nor the messages, the others gather, apply `EdgeTP` and scatter |
+| `natto.ops.fused.Contraction(table, num_events, slots, backend)` | the four-way contraction behind the `fused` strategies; `slots` declares per slot a `Slot(rows, num_rows, channel)`, with rows `Rows.IDENTITY`, `Rows.SINGLE` or an index tensor, and `backend` a `TorchBackend` or `TritonBackend`: every derivative of it is again one, so derivatives of any order use one operation, on PyTorch or one GPU kernel |
+| `MESSAGE_STRATEGIES` | the edge strategies |
+| backend, chunk | where `fused` runs, chosen when the operator is built (`natto.ops.fused.select_backend`): `torch` (default), or `triton`, which raises at construction without Triton and at call time on non-CUDA inputs. `chunk` is the target number of (row, channel, term) products per PyTorch step, with one row as the minimum unit (so exceeded when channels × terms > chunk, and not a peak-memory bound); other strategies ignore both |
 | `ExactBuffers` | base module whose coefficient buffers are regenerated from float64 on every cast |
 
 All strategies give the same outputs and derivatives; they differ in arithmetic

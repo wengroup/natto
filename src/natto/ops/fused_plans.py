@@ -1,0 +1,258 @@
+"""The ``fused`` strategies: the edge and atom TPs as contractions of `natto.ops.fused`.
+
+Each plan turns the terms of a TP, sectors included, into a `TermTable` and
+evaluates the TP as one contraction over its events: the edges, or the atoms. The
+plans adapt the feature layout (..., S, F, W) to the slots of the contraction and
+back, and declare how the events read each slot. ``FusedEdge`` also sums the TP of
+every edge onto its receiver atom, reading the sender features from the atom
+array, for `natto.ops.MessageTP`.
+"""
+
+import math
+import typing
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+
+from natto.expression import TPExpression
+from natto.ops.buffers import width
+from natto.ops.fused import (
+    Backend,
+    Contraction,
+    RowMap,
+    Rows,
+    Slot,
+    SlotName,
+    TermTable,
+    broadcast_rows,
+)
+
+
+class FusedEdge(nn.Module):
+    """The edge TP as one contraction over the edges.
+
+    The term table depends on the sectors of x and of the weights, which the inputs
+    set, so a table is prepared at the first call with each sector layout, in the
+    dtype and on the device of the inputs; module casts recast it afterwards.
+
+    Args:
+        expr: The exact terms.
+        L3: The output weights, in the order of the output.
+        parity: Route sectors by the parity of l2, as in `natto.ops.EdgeTP`.
+        backend: Where the contractions run.
+    """
+
+    def __init__(
+        self, expr: TPExpression, L3: list[int], parity: bool, backend: Backend
+    ):
+        super().__init__()
+        self.expression, self.L3 = expr, list(L3)
+        self.parity, self.backend = parity, backend
+        self.tables = nn.ModuleDict()  # by the sectors of x and of the weights
+        self.one_sector_terms = sum(len(t) for t in expr.terms)
+
+    def forward(self, x: Tensor, y: Tensor, W: Tensor) -> Tensor:
+        """The TP of each edge; batch shapes broadcast as in `natto.ops.EdgeTP`.
+
+        Args:
+            x: Shape (..., S, F, (L1 + 1)^2).
+            y: Shape (..., (L2 + 1)^2).
+            W: Path weights, shape (..., S or 1, P, F).
+
+        Returns:
+            Shape (..., S', F, sum(2 l3 + 1)).
+        """
+        shapes = dict(x=x.shape[:-3], y=y.shape[:-1], w=W.shape[:-3])
+        batch = torch.broadcast_shapes(*shapes.values())
+        num_events = math.prod(batch)
+        slots = {
+            s: Slot(broadcast_rows(shape, batch, x.device), math.prod(shape))
+            for s, shape in shapes.items()
+        }
+        slots["y"] = Slot(slots["y"].rows, slots["y"].num_rows, channel=False)
+        slots["g"] = Slot(Rows.IDENTITY, num_events)
+        h = self._contract(
+            x.reshape(-1, *x.shape[-3:]),
+            y.reshape(-1, y.shape[-1]),
+            W.reshape(-1, *W.shape[-3:]),
+            num_events,
+            slots,
+        )
+
+        return h.reshape(*batch, *h.shape[1:])
+
+    def message(
+        self,
+        x: Tensor,
+        y: Tensor,
+        W: Tensor,
+        sender: Tensor,
+        receiver: Tensor,
+        num_receivers: int,
+    ) -> Tensor:
+        """The TP of each edge with its sender's features, summed onto receivers.
+
+        Args:
+            x: Atom features, shape (Na, S, F, (L1 + 1)^2).
+            y: Edge inputs, shape (E, (L2 + 1)^2).
+            W: Path weights, shape (E, S or 1, P, F).
+            sender: Sender atom of each edge, shape (E,).
+            receiver: Receiver atom of each edge, shape (E,).
+            num_receivers: Number of receiver atoms.
+
+        Returns:
+            Shape (num_receivers, S', F, sum(2 l3 + 1)).
+        """
+        num_events = len(sender)
+        slots: dict[SlotName, Slot] = dict(
+            g=Slot(receiver, num_receivers),
+            x=Slot(sender, x.shape[0]),
+            w=Slot(Rows.IDENTITY, num_events),
+            y=Slot(Rows.IDENTITY, num_events, channel=False),
+        )
+
+        return self._contract(x, y, W, num_events, slots)
+
+    def multiplications(self) -> dict[str, int]:
+        """Each term multiplies its coefficient by x, y and the weight."""
+        return dict(channel=3 * self.one_sector_terms, row=0, forward=0)
+
+    def _contract(self, x, y, W, num_events: int, slots: dict) -> Tensor:
+        """x (Nx, S, F, W1), y (Ny, W2) and W (Nw, S_w, P, F), read as ``slots``
+        declares, to (Ng, S', F, W3)."""
+        sectors, weight_sectors = x.shape[1], W.shape[1]
+        table = self._table(sectors, weight_sectors, x)
+        op = Contraction(table, num_events, slots, self.backend)
+        x_slot = x.transpose(1, 2).flatten(2)  # (Nx, F, S W1)
+        w_slot = W.flatten(1, 2).transpose(1, 2)  # (Nw, F, S_w P)
+        h = op("g", x=x_slot, w=w_slot, y=y)  # (Ng, F, S' W3)
+        output_sectors = 2 if self.parity else sectors
+        output_width = table.sizes["a"] // output_sectors
+
+        return h.unflatten(2, (output_sectors, output_width)).transpose(1, 2)
+
+    def _table(self, sectors: int, weight_sectors: int, like: Tensor) -> TermTable:
+        if weight_sectors not in (1, sectors):
+            raise ValueError(f"W has {weight_sectors} sectors; x has {sectors}")
+        key = f"{sectors}_{weight_sectors}"
+        if key not in self.tables:
+            table = edge_table(
+                self.expression, self.L3, sectors, weight_sectors, self.parity
+            )
+            self.tables[key] = table.to(device=like.device, dtype=like.dtype)
+
+        return typing.cast(TermTable, self.tables[key])
+
+
+class FusedAtom(nn.Module):
+    """The atom TP as one contraction over the atoms, every sector product included.
+
+    Output sector d of the products of sectors e and f, d = e XOR f, reads the
+    weights (e, f, p); a weight table is read through the row ``index`` selects.
+    The term table is built here and follows module casts.
+
+    Args:
+        expr: The exact terms.
+        L3: The output weights, in the order of the output.
+        Nz: Number of sectors, 1 or 2.
+        backend: Where the contractions run.
+    """
+
+    requires_identical_inputs = False
+
+    def __init__(self, expr: TPExpression, L3: list[int], Nz: int, backend: Backend):
+        super().__init__()
+        self.Nz, self.num_paths, self.backend = Nz, len(expr.paths), backend
+        self.table = atom_table(expr, L3, Nz)
+        self.one_sector_terms = sum(len(t) for t in expr.terms)
+
+    def forward(
+        self, x: Tensor, y: Tensor, W: Tensor, index: Tensor | None = None
+    ) -> Tensor:
+        """The arguments and output of `natto.ops.AtomTP`."""
+        # x, y and the index broadcast to one batch of atoms; each reads its rows
+        # through an index map rather than an expanded copy
+        shapes = [x.shape[:-3], y.shape[:-3]]
+        if index is not None:
+            shapes.append(index.shape)
+        batch = torch.broadcast_shapes(*shapes)
+        num_events, num_channels = math.prod(batch), x.shape[-2]
+        W = W.reshape(-1, self.Nz * self.Nz * self.num_paths, num_channels)
+        w_rows: RowMap
+        if index is None:
+            w_rows = Rows.SINGLE  # one set of weights for every atom
+        else:
+            w_rows = index.expand(batch).reshape(-1)
+        slots: dict[SlotName, Slot] = dict(
+            g=Slot(Rows.IDENTITY, num_events),
+            x=Slot(broadcast_rows(x.shape[:-3], batch, x.device), x.shape[:-3].numel()),
+            w=Slot(w_rows, W.shape[0]),
+            y=Slot(broadcast_rows(y.shape[:-3], batch, y.device), y.shape[:-3].numel()),
+        )
+        op = Contraction(self.table, num_events, slots, self.backend)
+        z = op(
+            "g",
+            x=x.reshape(-1, *x.shape[-3:]).transpose(1, 2).flatten(2),  # (Nx, F, S W1)
+            w=W.transpose(1, 2),  # (T, F, Q)
+            y=y.reshape(-1, *y.shape[-3:]).transpose(1, 2).flatten(2),  # (Ny, F, S W2)
+        )
+        output_width = self.table.sizes["a"] // self.Nz
+
+        return (
+            z.unflatten(2, (self.Nz, output_width))
+            .transpose(1, 2)
+            .reshape(*batch, self.Nz, num_channels, output_width)
+        )
+
+    def multiplications(self) -> dict[str, int]:
+        """Each term multiplies its coefficient by x, y and the weight."""
+        return dict(channel=3 * self.one_sector_terms, row=0, forward=0)
+
+
+def edge_table(
+    expr: TPExpression, L3: list[int], S: int, S_w: int, parity: bool
+) -> TermTable:
+    """The terms of the edge TP with sectors.
+
+    q = (sector of W, path), a = (output sector, component), b = (input sector,
+    component), c = component of y; with ``parity`` input sector s feeds output
+    sector s XOR (l2 mod 2).
+    """
+    P, W1, W2 = len(expr.paths), width(expr.L1), width(expr.L2)
+    W3 = sum(2 * l3 + 1 for l3 in L3)
+    offset = dict(zip(L3, np.cumsum([0] + [2 * l3 + 1 for l3 in L3])))
+    S_out = 2 if parity else S
+    terms = []
+    for s in range(S):
+        for p, ((_, l2, l3), path) in enumerate(zip(expr.paths, expr.terms)):
+            d = s ^ (l2 % 2) if parity else s
+            q = (s if S_w > 1 else 0) * P + p
+            for t in path:
+                a = d * W3 + offset[l3] + t.output
+                terms.append((q, a, s * W1 + t.a, t.b, expr.coefficient(p, t)))
+
+    return TermTable(terms, dict(q=S_w * P, a=S_out * W3, b=S * W1, c=W2))
+
+
+def atom_table(expr: TPExpression, L3: list[int], Nz: int) -> TermTable:
+    """The terms of the atom TP with sectors.
+
+    q = (e, f, path), a = (e XOR f, component), b = (e, component of x),
+    c = (f, component of y); with one sector, q is the path.
+    """
+    P, W1, W2 = len(expr.paths), width(expr.L1), width(expr.L2)
+    W3 = sum(2 * l3 + 1 for l3 in L3)
+    offset = dict(zip(L3, np.cumsum([0] + [2 * l3 + 1 for l3 in L3])))
+    terms = []
+    for e in range(Nz):
+        for f in range(Nz):
+            for p, ((_, _, l3), path) in enumerate(zip(expr.paths, expr.terms)):
+                q = (e * Nz + f) * P + p
+                for t in path:
+                    a = (e ^ f) * W3 + offset[l3] + t.output
+                    b, c = e * W1 + t.a, f * W2 + t.b
+                    terms.append((q, a, b, c, expr.coefficient(p, t)))
+    sizes = dict(q=Nz * Nz * P, a=Nz * W3, b=Nz * W1, c=Nz * W2)
+
+    return TermTable(terms, sizes)

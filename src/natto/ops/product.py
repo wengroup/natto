@@ -11,13 +11,16 @@ are produced, learned or not, is up to the caller. Features carry a sector axis 
 second input without sectors or channels, such as the harmonics of an edge;
 ``AtomTP`` takes two feature tensors. The evaluation strategy is chosen by name
 (see `natto.ops.strategies`); all strategies give the same outputs and derivatives.
+Where the ``fused`` strategy runs is chosen separately, by ``backend`` and
+``chunk``, when the operator is built; the other strategies run as PyTorch
+operations.
 """
 
-import torch
 from torch import Tensor, nn
 
 from natto.expression import get_tp_expression
-from natto.ops.strategies import ATOM_STRATEGIES, EDGE_STRATEGIES
+from natto.ops.fused import select_backend
+from natto.ops.strategies import atom_plan, edge_plan
 
 Path = tuple[int, int, int]
 
@@ -39,6 +42,12 @@ class EdgeTP(nn.Module):
         strategy: One of ``EDGE_STRATEGIES``. ``edge_frame`` needs y to be the
             harmonics of a unit vector, as made by `natto.ops.Harmonics`.
         parity: Route sectors by the parity of l2, as above.
+        backend: Where ``fused`` runs, chosen here: ``torch``, or ``triton``,
+            which raises here without Triton and on each call without CUDA
+            inputs. See `natto.ops.fused.select_backend`.
+        chunk: For ``fused`` on PyTorch, the target number of (row, channel,
+            term) products per step, at least one row; see
+            `natto.ops.fused.TorchBackend`.
 
     Example::
 
@@ -54,16 +63,15 @@ class EdgeTP(nn.Module):
         L3: list[int],
         strategy: str = "dense",
         parity: bool = False,
+        backend: str = "torch",
+        chunk: int = 2**24,
     ):
         super().__init__()
         self.strategy = strategy
         self.parity = parity
+        self.backend = select_backend(backend, chunk)
         self.expression = get_tp_expression(paths, L1=L1, L2=L2)
-        self.plan = _plan(EDGE_STRATEGIES, strategy, self.expression, list(L3))
-        if parity:
-            l2 = torch.tensor([l2 for _, l2, _ in self.expression.paths])
-            odd = (l2[self.plan.row_path] % 2).bool()
-            self.register_buffer("odd_rows", odd, persistent=False)
+        self.plan = edge_plan(strategy, self.expression, L3, parity, self.backend)
 
     def forward(self, x: Tensor, y: Tensor, W: Tensor) -> Tensor:
         """
@@ -76,26 +84,7 @@ class EdgeTP(nn.Module):
             Shape (..., S, F, sum(2 l3 + 1)), with S = 2 under ``parity`` and the
             batch shape ... of x, y and W broadcast.
         """
-        # the batch shape is that of x, y and W broadcast, whether or not a strategy
-        # reads y: x carries it into every plan (a view, no copy)
-        batch = torch.broadcast_shapes(x.shape[:-3], y.shape[:-1], W.shape[:-3])
-        x = x.expand(*batch, *x.shape[-3:])
-        ctx = self.plan.prepare(y)
-        S = self.plan.edge_partial(x, ctx, W)  # (..., S, F, rows)
-        if self.parity:
-            if S.shape[-3] == 2:  # rows of odd l2 move to the other sector
-                S = torch.where(self.odd_rows, S.flip(-3), S)
-            else:
-                zero = torch.zeros_like(S)
-                S = torch.cat(
-                    [
-                        torch.where(self.odd_rows, zero, S),
-                        torch.where(self.odd_rows, S, zero),
-                    ],
-                    dim=-3,
-                )
-
-        return self.plan.finish(S, ctx)
+        return self.plan(x, y, W)
 
 
 class AtomTP(nn.Module):
@@ -116,6 +105,12 @@ class AtomTP(nn.Module):
         strategy: One of ``ATOM_STRATEGIES``. ``self`` and ``self_folded`` need y to
             be x.
         Nz: Number of sectors, 1 or 2.
+        backend: Where ``fused`` runs, chosen here: ``torch``, or ``triton``,
+            which raises here without Triton and on each call without CUDA
+            inputs. See `natto.ops.fused.select_backend`.
+        chunk: For ``fused`` on PyTorch, the target number of (row, channel,
+            term) products per step, at least one row; see
+            `natto.ops.fused.TorchBackend`.
     """
 
     def __init__(
@@ -126,18 +121,17 @@ class AtomTP(nn.Module):
         L3: list[int],
         strategy: str = "dense",
         Nz: int = 1,
+        backend: str = "torch",
+        chunk: int = 2**24,
     ):
         super().__init__()
         if Nz not in (1, 2):
             raise ValueError(f"Nz must be 1 or 2; got {Nz}")
         self.strategy = strategy
         self.Nz = Nz
+        self.backend = select_backend(backend, chunk)
         self.expression = get_tp_expression(paths, L1=L1, L2=L2)
-        self.plan = _plan(ATOM_STRATEGIES, strategy, self.expression, list(L3), Nz)
-        if Nz == 2:
-            # S_z2[d, e, f] = 1 if e XOR f == d
-            S = torch.tensor([[[1.0, 0.0], [0.0, 1.0]], [[0.0, 1.0], [1.0, 0.0]]])
-            self.register_buffer("S_z2", S, persistent=False)
+        self.plan = atom_plan(strategy, self.expression, L3, Nz, self.backend)
 
     def forward(
         self, x: Tensor, y: Tensor, W: Tensor, index: Tensor | None = None
@@ -158,16 +152,5 @@ class AtomTP(nn.Module):
         """
         if self.plan.requires_identical_inputs and y is not x:
             raise ValueError(f"The {self.strategy!r} strategy needs y to be x.")
-        if self.Nz == 1:
-            return self.plan.weighted(x, y, W, index)
 
-        return self.plan.sectors(x, y, W, index, self.S_z2)
-
-
-def _plan(strategies: dict, strategy: str, expression, L3: list[int], *args):
-    if strategy not in strategies:
-        raise ValueError(
-            f"strategy must be one of {tuple(strategies)}; got {strategy!r}"
-        )
-
-    return strategies[strategy](expression, L3, *args)
+        return self.plan(x, y, W, index)

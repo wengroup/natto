@@ -1,5 +1,7 @@
 """Shared inputs and the term-by-term reference for the natto.ops tests."""
 
+import functools
+
 import numpy as np
 import torch
 
@@ -60,3 +62,25 @@ def evaluate_expression(expr, x, y, w):
             out[..., offsets[l3] + t.output] += w[..., p] * value
 
     return out
+
+
+def close(a, b):
+    torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
+
+
+def check(f_ref, f, args):
+    """Values, first and second derivatives of f against f_ref."""
+    args = tuple(t.clone().requires_grad_(True) for t in args)
+    close(f(*args), f_ref(*args))
+    # an input the output does not depend on has zero derivatives
+    grad = functools.partial(
+        torch.autograd.grad, allow_unused=True, materialize_grads=True
+    )
+    ga = grad(f_ref(*args).pow(2).sum(), args, create_graph=True)
+    gb = grad(f(*args).pow(2).sum(), args, create_graph=True)
+    for u, v in zip(ga, gb):
+        close(v, u)
+    ha = grad(sum(g.sum() for g in ga), args)
+    hb = grad(sum(g.sum() for g in gb), args)
+    for u, v in zip(ha, hb):
+        close(v, u)
