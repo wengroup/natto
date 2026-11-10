@@ -225,15 +225,16 @@ def test_self_strategy_needs_x():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("Nz, table", [(1, False), (2, True)])
-def test_fused_atom_gpu(dtype, Nz, table):
-    # the Triton kernel against dense on the GPU, values and two derivatives, at
+@pytest.mark.parametrize("backend", ["triton", "tilelang"])
+def test_fused_atom_gpu(dtype, Nz, table, backend):
+    # the GPU kernels against dense on the GPU, values and two derivatives, at
     # a size where every program shape is used: blocks of atoms summed into one
     # weight row without a table, atomics into table rows with one
-    pytest.importorskip("triton")
+    pytest.importorskip(backend)
     L, N, F = 3, 3000, 40
     p = paths(L, L, list(range(L + 1)))
     ref = AtomTP(p, L, L, list(range(L + 1)), "dense", Nz).cuda()
-    new = AtomTP(p, L, L, list(range(L + 1)), "fused", Nz, backend="triton").cuda()
+    new = AtomTP(p, L, L, list(range(L + 1)), "fused", Nz, backend=backend).cuda()
     g = torch.Generator().manual_seed(0)
     shape = ((4,) if table else ()) + ((len(p), F) if Nz == 1 else (2, 2, len(p), F))
     W = torch.randn(shape, generator=g).to("cuda", dtype).requires_grad_(True)

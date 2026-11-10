@@ -86,9 +86,9 @@ Z2 grading where sector 1 is odd), F channels, and the compact layout.
 | `EDGE_STRATEGIES`, `ATOM_STRATEGIES` | the evaluation strategies by name: `dense`, `shared`, `harmonic_first`, `edge_frame`, `fused`; `dense`, `shared`, `folded`, `self`, `self_folded`, `fused` |
 | `GENERAL_STRATEGY` | for each atom strategy, the one to use when y is not x |
 | `MessageTP(paths, L1, L2, L3, strategy="dense", parity=False, backend="torch", chunk=2**24)` | module: `forward(x, y, W, sender, receiver, num_receivers)`, the edge TP of the sender features `x[sender]` summed onto receivers; `strategy` is an edge strategy: `fused` forms neither the gathered features nor the messages, the others gather, apply `EdgeTP` and scatter |
-| `natto.ops.fused.Contraction(table, num_events, slots, backend)` | the four-way contraction behind the `fused` strategies; `slots` declares per slot a `Slot(rows, num_rows, channel)`, with rows `Rows.IDENTITY`, `Rows.SINGLE` or an index tensor, and `backend` a `TorchBackend` or `TritonBackend`: every derivative of it is again one, so derivatives of any order use one operation, on PyTorch or one GPU kernel |
+| `natto.ops.fused.Contraction(table, num_events, slots, backend)` | the four-way contraction behind the `fused` strategies; `slots` declares per slot a `Slot(rows, num_rows, channel)`, with rows `Rows.IDENTITY`, `Rows.SINGLE` or an index tensor, and `backend` a `TorchBackend`, `TritonBackend` or `TileLangBackend`: every derivative of it is again one, so derivatives of any order use one operation, on PyTorch or one GPU kernel |
 | `MESSAGE_STRATEGIES` | the edge strategies |
-| backend, chunk | where `fused` runs, chosen when the operator is built (`natto.ops.fused.select_backend`): `torch` (default), or `triton`, which raises at construction without Triton and at call time on non-CUDA inputs. `chunk` is the target number of (row, channel, term) products per PyTorch step, with one row as the minimum unit (so exceeded when channels × terms > chunk, and not a peak-memory bound); other strategies ignore both |
+| backend, chunk | where `fused` runs, chosen when the operator is built (`natto.ops.fused.select_backend`): `torch` (default), `triton` or `tilelang`. GPU backends raise at construction without their optional compiler package and at call time on non-CUDA inputs. TileLang currently supports float32 and float64 and is pending GPU validation. `chunk` is the target number of (row, channel, term) products per PyTorch step, with one row as the minimum unit (so exceeded when channels × terms > chunk, and not a peak-memory bound); other strategies ignore both |
 | `ExactBuffers` | base module whose coefficient buffers are regenerated from float64 on every cast |
 
 All strategies give the same outputs and derivatives; they differ in arithmetic
@@ -108,3 +108,23 @@ input group of the operator, with a leading ellipsis on every operand for batche
 tensor of an extraction operator and of the natural projector, the ICT of an embedding
 operator, `X` and `Y` of a coupling operator, and each copy of the unit vector of a
 harmonic operator.
+
+
+### Experimental TileLang backend
+
+The schedule tiles events and channels, accumulating one output component in a
+local fragment. Shared-row derivatives reduce events within a block, and
+channel-free outputs reduce channels before global accumulation. Indexed rows
+use atomics; summation order is not deterministic. Input strides and event/atom
+row counts are runtime symbols, so transposed
+weights are read directly and varying graph sizes reuse a kernel. Only model
+dimensions, dtype and schedule choices specialize compilation. Reduced fragments
+are staged through small shared buffers before explicitly owned atomic writes.
+Benchmarking must include dispatch and coefficient/index preparation. No per-edge
+gathered feature or message array is formed.
+
+The implementation is experimental: GPU compilation, numerical validation and
+resource/performance measurements are pending. Tile sizes are initial candidates,
+not measured optima. The GPU message and atom tests run both backends through
+value, first-derivative and second-derivative comparisons. Use
+`dev/ops/bench_tp.py --backend tilelang` with the fused strategy for comparisons.

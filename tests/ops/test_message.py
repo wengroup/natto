@@ -87,9 +87,12 @@ def test_fused_edges(E):
     check(run(ref), run(new.edges), (x, v, W.double()))
 
 
-def test_backend():
+@pytest.mark.parametrize("backend", ["triton", "tilelang"])
+def test_backend(backend):
     # chosen when the operator is built, the same for every operator
-    from natto.ops import triton as kernels
+    import importlib
+
+    kernels = importlib.import_module(f"natto.ops.{backend}")
 
     tp, P = message("fused", 1, 1, False)
     assert tp.edge.backend.name == tp.edge.plan.backend.name == "torch"
@@ -97,10 +100,10 @@ def test_backend():
         message("fused", 1, 1, False, backend="auto")
     if not kernels.AVAILABLE:
         with pytest.raises(RuntimeError, match="not installed"):
-            AtomTP(paths(1, 1, [0]), 1, 1, [0], "fused", backend="triton")
+            AtomTP(paths(1, 1, [0]), 1, 1, [0], "fused", backend=backend)
     else:
-        # no fallback: CPU inputs to the triton backend raise
-        tp, P = message("fused", 1, 1, False, backend="triton")
+        # no fallback: CPU inputs to a GPU backend raise
+        tp, P = message("fused", 1, 1, False, backend=backend)
         x = random_features((NA, 1, F), 1)
         y = torch.zeros(len(SENDER), 4, dtype=torch.float64)
         W = torch.zeros(len(SENDER), 1, P, F, dtype=torch.float64)
@@ -111,11 +114,12 @@ def test_backend():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("S, S_w, parity", [(1, 1, False), (2, 2, True)])
-def test_triton(dtype, S, S_w, parity):
+@pytest.mark.parametrize("backend", ["triton", "tilelang"])
+def test_fused_message_gpu(dtype, S, S_w, parity, backend):
     # the kernels against the PyTorch backend, with first and second derivatives
-    pytest.importorskip("triton")
+    pytest.importorskip(backend)
     torch_tp, P = message("fused", 3, 3, parity, backend="torch")
-    triton_tp, _ = message("fused", 3, 3, parity, backend="triton")
+    gpu_tp, _ = message("fused", 3, 3, parity, backend=backend)
     h = Harmonics(3).cuda()
     g = torch.Generator().manual_seed(0)
     E, Na, F = 2000, 300, 40
@@ -134,5 +138,5 @@ def test_triton(dtype, S, S_w, parity):
 
         return (out, *grads, *second)
 
-    for a, b in zip(outputs(torch_tp.cuda()), outputs(triton_tp.cuda())):
+    for a, b in zip(outputs(torch_tp.cuda()), outputs(gpu_tp.cuda())):
         torch.testing.assert_close(b, a, **tol)

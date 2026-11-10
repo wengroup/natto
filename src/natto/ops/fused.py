@@ -17,8 +17,8 @@ gives the output, its gradients and every higher derivative, which is what force
 training needs. Nothing per event is kept between the products of one term: no
 gathered features, messages or per-edge partial sums are formed.
 
-Backends: PyTorch, in chunks of events, and a Triton kernel
-(`natto.ops.triton`) for CUDA tensors; an operator chooses its backend once, when
+Backends: PyTorch, in chunks of events, and optional Triton and TileLang
+CUDA kernels; an operator chooses its backend once, when
 it is built (`select_backend`).
 """
 
@@ -129,26 +129,55 @@ class TritonBackend:
         return kernels.contract(op, out, tensors)
 
 
+class TileLangBackend:
+    """Optional TileLang CUDA backend for tiled fused contractions.
+
+    Raises:
+        RuntimeError: If TileLang is not installed.
+    """
+
+    name = "tilelang"
+
+    def __init__(self):
+        from natto.ops import tilelang as kernels
+
+        if not kernels.AVAILABLE:
+            raise RuntimeError(
+                "the tilelang backend needs TileLang, which is not installed"
+            )
+
+    def contract(self, op: "Contraction", out: SlotName, tensors: dict) -> Tensor:
+        if not next(iter(tensors.values())).is_cuda:
+            raise RuntimeError(
+                "the tilelang backend needs CUDA tensors; use backend='torch' on the CPU"
+            )
+        from natto.ops import tilelang as kernels
+
+        return kernels.contract(op, out, tensors)
+
+
 def select_backend(backend: str = "torch", chunk: int = 2**24) -> Backend:
     """The backend of an operator, chosen when it is built.
 
     Args:
-        backend: ``torch``, or ``triton``, which needs Triton and, on every call,
-            CUDA tensors.
+        backend: ``torch``, ``triton`` or ``tilelang``. GPU backends require
+            their optional compiler package and CUDA tensors on every call.
         chunk: For ``torch``, see `TorchBackend`.
 
     Returns:
-        A `TorchBackend` or a `TritonBackend`.
+        A `TorchBackend`, `TritonBackend` or `TileLangBackend`.
 
     Raises:
         ValueError: For an unknown backend.
-        RuntimeError: For ``triton`` without Triton installed.
+        RuntimeError: If the selected GPU compiler is not installed.
     """
     if backend == "torch":
         return TorchBackend(chunk)
     if backend == "triton":
         return TritonBackend()
-    raise ValueError(f"backend must be torch or triton; got {backend!r}")
+    if backend == "tilelang":
+        return TileLangBackend()
+    raise ValueError(f"backend must be torch, triton or tilelang; got {backend!r}")
 
 
 class TermTable(ExactBuffers):

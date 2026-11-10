@@ -1,0 +1,156 @@
+"""GPU checks of reduction modes and derivative slots in the TileLang kernel."""
+
+import pytest
+import torch
+
+from natto.ops.fused import (
+    INDEX,
+    SLOTS,
+    Contraction,
+    Rows,
+    Slot,
+    TermTable,
+    TorchBackend,
+    select_backend,
+)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("shared_y", [False, True])
+def test_contraction_slots(dtype, shared_y):
+    """Check every output slot, partial tiles, unused components and strided inputs."""
+    pytest.importorskip("tilelang")
+    events, channels = 35, 33
+    table = TermTable(
+        [
+            (0, 0, 0, 0, 0.5),
+            (1, 0, 1, 1, -0.75),
+            (1, 1, 0, 1, 1.25),
+            (2, 1, 1, 0, -2.0),
+        ],
+        dict(q=4, a=3, b=3, c=3),
+    ).to(device="cuda", dtype=dtype)
+    slots = dict(
+        g=Slot(Rows.IDENTITY, events),
+        x=Slot(torch.arange(events, device="cuda") % 3, 4),
+        w=Slot(Rows.SINGLE, 1),
+        y=Slot(
+            Rows.SINGLE if shared_y else Rows.IDENTITY,
+            1 if shared_y else events,
+            channel=False,
+        ),
+    )
+    generator = torch.Generator(device="cuda").manual_seed(19)
+    values = {}
+    for slot in SLOTS:
+        shape = (slots[slot].num_rows,)
+        if slots[slot].channel:
+            shape += (channels,)
+        shape += (2 * table.sizes[INDEX[slot]],)
+        values[slot] = torch.randn(
+            shape, device="cuda", dtype=dtype, generator=generator
+        )[..., ::2].requires_grad_()
+    reference = Contraction(table, events, slots, TorchBackend())
+    candidate = Contraction(table, events, slots, select_backend("tilelang"))
+    tolerance = (
+        dict(rtol=2e-4, atol=2e-4)
+        if dtype == torch.float32
+        else dict(rtol=1e-10, atol=1e-10)
+    )
+
+    for out in SLOTS:
+        inputs = {s: values[s] for s in SLOTS if s != out}
+
+        def evaluate(op):
+            output = op(out, **inputs)
+            first = torch.autograd.grad(
+                output.square().sum(), tuple(inputs.values()), create_graph=True
+            )
+            second = torch.autograd.grad(
+                sum(g.sum() for g in first), tuple(inputs.values())
+            )
+
+            return (output, *first, *second)
+
+        for expected, actual in zip(evaluate(reference), evaluate(candidate)):
+            torch.testing.assert_close(actual, expected, **tolerance)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("events, empty_terms", [(0, False), (9, True)])
+def test_empty_contraction(events, empty_terms):
+    """Empty work preserves zero outputs and differentiability without a launch."""
+    pytest.importorskip("tilelang")
+    table = TermTable(
+        [] if empty_terms else [(0, 0, 0, 0, 1.0)], dict(q=1, a=1, b=1, c=1)
+    ).cuda()
+    slots = {s: Slot(Rows.IDENTITY, events) for s in SLOTS}
+    op = Contraction(table, events, slots, select_backend("tilelang"))
+    inputs = {
+        s: torch.ones(events, 1, 1, device="cuda", requires_grad=True)
+        for s in SLOTS
+        if s != "g"
+    }
+    output = op("g", **inputs)
+    first = torch.autograd.grad(output.sum(), tuple(inputs.values()), create_graph=True)
+    second = torch.autograd.grad(sum(g.sum() for g in first), tuple(inputs.values()))
+    for value in (output, *first, *second):
+        assert torch.count_nonzero(value) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("varying", [False, True])
+def test_graph_sizes_and_strides_reuse_kernel(monkeypatch, varying):
+    """Changing graph sizes/layouts must neither compile again nor pack inputs."""
+    pytest.importorskip("tilelang")
+    from natto.ops.tilelang import kernels
+
+    factory = kernels._kernel
+    compiled = []
+    pointers = []
+
+    def tracked_factory(*args):
+        kernel = factory(*args)
+        compiled.append(kernel)
+
+        def launch(*buffers):
+            pointers.append([t.data_ptr() for t in buffers[:3]])
+
+            return kernel(*buffers)
+
+        return launch
+
+    monkeypatch.setattr(kernels, "_kernel", tracked_factory)
+    table = TermTable([(0, 0, 0, 0, 1.0)], dict(q=2, a=2, b=2, c=2)).cuda()
+    for out in SLOTS:
+        compiled.clear()
+        for events, atoms, strided in [(9, 4, True), (35, 7, False), (17, 5, True)]:
+            slots = dict(
+                g=Slot(torch.arange(events, device="cuda") % atoms, atoms),
+                x=Slot(torch.arange(events, device="cuda") % atoms, atoms),
+                w=Slot(Rows.SINGLE, 1),
+                y=Slot(Rows.IDENTITY, events, channel=False),
+            )
+            values = {}
+            for slot in SLOTS:
+                rows = slots[slot].num_rows
+                shape = (rows, 2, 33) if slots[slot].channel else (rows, 2)
+                value = torch.ones(shape, device="cuda")
+                if varying:
+                    # Small integers keep exact-count checks while making wrong
+                    # row/channel/component strides observable after cache reuse.
+                    value.copy_(
+                        torch.arange(value.numel(), device="cuda").reshape(shape) % 7
+                        + 1
+                    )
+                if slots[slot].channel:
+                    value = value.transpose(1, 2)
+                values[slot] = value if strided else value.contiguous()
+            op = Contraction(table, events, slots, TorchBackend())
+            inputs = {s: values[s] for s in SLOTS if s != out}
+            expected = op.backend.contract(op, out, inputs)
+            actual = kernels.contract(op, out, inputs)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            assert pointers[-1] == [t.data_ptr() for t in inputs.values()]
+        assert all(kernel is compiled[0] for kernel in compiled)

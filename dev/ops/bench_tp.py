@@ -316,7 +316,10 @@ parser.add_argument("--rows", type=int, default=32000, help="edges or atoms")
 parser.add_argument("--degree", type=int, default=32, help="message: edges per atom")
 parser.add_argument("--strategies", default="all")
 parser.add_argument(
-    "--backend", default="torch", choices=["torch", "triton"], help="where fused runs"
+    "--backend",
+    default="torch",
+    choices=["torch", "triton", "tilelang"],
+    help="where fused runs",
 )
 parser.add_argument("--steps", default="forward,backward,double")
 parser.add_argument("--dtype", default="float32", choices=sorted(DTYPES))
