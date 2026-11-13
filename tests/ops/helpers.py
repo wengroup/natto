@@ -84,3 +84,30 @@ def check(f_ref, f, args):
     hb = grad(sum(g.sum() for g in gb), args)
     for u, v in zip(ha, hb):
         close(v, u)
+
+
+def check_gpu_precision(actual, reference):
+    """Check float32 accuracy against a same-input float64 oracle.
+
+    Both relative L2 and maximum error relative to the largest reference entry
+    must be at most 5e-6. An entirely zero oracle uses an absolute 1e-6 bound.
+    Each output/derivative tensor is checked independently, including finiteness.
+    """
+    for index, (value, oracle) in enumerate(zip(actual, reference, strict=True)):
+        assert value.shape == oracle.shape, f"shape mismatch in output {index}"
+        assert value.dtype == torch.float32, f"expected float32 output {index}"
+        assert oracle.dtype == torch.float64, f"expected float64 oracle {index}"
+        value, oracle = value.detach().double(), oracle.detach()
+        assert torch.isfinite(value).all(), f"nonfinite output {index}"
+        assert torch.isfinite(oracle).all(), f"nonfinite oracle {index}"
+        if not oracle.numel():
+            continue
+        error = value - oracle
+        peak = oracle.abs().max()
+        if peak == 0:
+            assert error.abs().max() <= 1e-6, f"zero-oracle output {index}"
+            continue
+        relative_l2 = error.norm() / oracle.norm()
+        scaled_max = error.abs().max() / peak
+        assert relative_l2 <= 5e-6, f"output {index}: relative L2 {relative_l2.item()}"
+        assert scaled_max <= 5e-6, f"output {index}: scaled max {scaled_max.item()}"

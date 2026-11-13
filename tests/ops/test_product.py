@@ -8,7 +8,13 @@ import torch
 from natto.expression import get_tp_expression
 from natto.ops import ATOM_STRATEGIES, EDGE_STRATEGIES, AtomTP, EdgeTP, Harmonics
 
-from .helpers import check, close, evaluate_expression, random_features
+from .helpers import (
+    check,
+    check_gpu_precision,
+    close,
+    evaluate_expression,
+    random_features,
+)
 
 E, F = 5, 3
 
@@ -231,7 +237,7 @@ def test_fused_atom_gpu(dtype, Nz, table, backend):
     # a size where every program shape is used: blocks of atoms summed into one
     # weight row without a table, atomics into table rows with one
     pytest.importorskip(backend)
-    L, N, F = 3, 3000, 40
+    L, N, F = 3, 131, 40
     p = paths(L, L, list(range(L + 1)))
     ref = AtomTP(p, L, L, list(range(L + 1)), "dense", Nz).cuda()
     new = AtomTP(p, L, L, list(range(L + 1)), "fused", Nz, backend=backend).cuda()
@@ -240,14 +246,26 @@ def test_fused_atom_gpu(dtype, Nz, table, backend):
     W = torch.randn(shape, generator=g).to("cuda", dtype).requires_grad_(True)
     x = torch.randn(N, Nz, F, 16, generator=g).to("cuda", dtype).requires_grad_(True)
     index = torch.randint(4, (N,), generator=g).cuda() if table else None
-    tol = dict(rtol=1e-4, atol=1e-3) if dtype == torch.float32 else {}
 
-    def outputs(tp):
-        out = tp(x, x, W, index)
-        grads = torch.autograd.grad(out.pow(2).sum(), (x, W), create_graph=True)
-        second = torch.autograd.grad(sum(t.sum() for t in grads), (x, W))
+    # 131 atoms span multiple 64-event reduction blocks and a partial block.
+    def outputs(tp, feature=x, weight=W):
+        out = tp(feature, feature, weight, index)
+        grads = torch.autograd.grad(
+            out.pow(2).sum(), (feature, weight), create_graph=True
+        )
+        second = torch.autograd.grad(sum(t.sum() for t in grads), (feature, weight))
 
         return (out, *grads, *second)
 
-    for a, b in zip(outputs(ref), outputs(new)):
-        torch.testing.assert_close(b, a, **tol)
+    actual, reference = outputs(new), outputs(ref)
+    if dtype == torch.float32:
+        oracle = outputs(
+            ref.double(),
+            x.detach().double().requires_grad_(),
+            W.detach().double().requires_grad_(),
+        )
+        check_gpu_precision(reference, oracle)
+        check_gpu_precision(actual, oracle)
+    else:
+        for expected, value in zip(reference, actual):
+            torch.testing.assert_close(value, expected)

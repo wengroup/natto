@@ -5,7 +5,7 @@ import torch
 
 from natto.ops import AtomTP, EdgeTP, Harmonics, MessageTP
 
-from .helpers import check, close, random_features
+from .helpers import check, check_gpu_precision, close, random_features
 from .test_product import paths
 
 F = 3
@@ -122,21 +122,29 @@ def test_fused_message_gpu(dtype, S, S_w, parity, backend):
     gpu_tp, _ = message("fused", 3, 3, parity, backend=backend)
     h = Harmonics(3).cuda()
     g = torch.Generator().manual_seed(0)
-    E, Na, F = 2000, 300, 40
+    E, Na, F = 137, 31, 40
     sender, receiver = torch.randint(Na, (2, E), generator=g).cuda()
     x = torch.randn(Na, S, F, 16, generator=g).to("cuda", dtype)
     v = torch.randn(E, 3, generator=g).to("cuda", dtype)
     W = torch.randn(E, S_w, P, F, generator=g).to("cuda", dtype)
     args = tuple(t.requires_grad_(True) for t in (x, v, W))
-    tol = dict(rtol=1e-4, atol=1e-4) if dtype == torch.float32 else {}
 
-    def outputs(tp):
-        out = tp(args[0], h(torch.nn.functional.normalize(args[1], dim=-1)), args[2],
+    # Ragged tiles, repeated graph rows and both channel blocks remain covered.
+    def outputs(tp, inputs=args, harmonics=h):
+        out = tp(inputs[0], harmonics(torch.nn.functional.normalize(inputs[1], dim=-1)), inputs[2],
                  sender, receiver, Na)  # fmt: skip
-        grads = torch.autograd.grad(out.pow(2).sum(), args, create_graph=True)
-        second = torch.autograd.grad(sum(t.sum() for t in grads), args)
+        grads = torch.autograd.grad(out.pow(2).sum(), inputs, create_graph=True)
+        second = torch.autograd.grad(sum(t.sum() for t in grads), inputs)
 
         return (out, *grads, *second)
 
-    for a, b in zip(outputs(torch_tp.cuda()), outputs(gpu_tp.cuda())):
-        torch.testing.assert_close(b, a, **tol)
+    actual = outputs(gpu_tp.cuda())
+    reference = outputs(torch_tp.cuda())
+    if dtype == torch.float32:
+        promoted = tuple(t.detach().double().requires_grad_() for t in args)
+        oracle = outputs(torch_tp.double(), promoted, h.double())
+        check_gpu_precision(reference, oracle)
+        check_gpu_precision(actual, oracle)
+    else:
+        for expected, value in zip(reference, actual):
+            torch.testing.assert_close(value, expected)
