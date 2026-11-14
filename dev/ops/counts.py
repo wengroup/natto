@@ -49,7 +49,7 @@ def edge_counts(L: int, polar: bool) -> dict[str, tuple[str, str]]:
         "fused": str(3 * c["terms"]),
     }
 
-    return {s: (formula[s], _executed(tp.plan)) for s, tp in tps.items()}
+    return {s: (formula[s], _executed(tp)) for s, tp in tps.items()}
 
 
 def atom_counts(L: int, polar: bool) -> dict[str, tuple[str, str]]:
@@ -67,11 +67,13 @@ def atom_counts(L: int, polar: bool) -> dict[str, tuple[str, str]]:
         "fused": str(3 * c["terms"]),
     }
 
-    return {s: (formula[s], _executed(tp.plan)) for s, tp in tps.items()}
+    return {s: (formula[s], _executed(tp)) for s, tp in tps.items()}
 
 
-def _executed(plan) -> str:
-    m = plan.multiplications()
+def _executed(tp) -> str:
+    m = tp.plan.multiplications()
+    if m is None:
+        return "einsum-planned"
 
     return _fmt(m["channel"], m["row"], m["forward"])
 

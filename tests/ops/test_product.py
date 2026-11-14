@@ -136,6 +136,7 @@ def test_dense_matches_expression(L1, L2, L3):
     # dense against the exact terms; y carries no sector or channel and the weights
     # no sector, so the evaluation broadcasts them
     p = paths(L1, L2, L3)
+    p = p[::2] + p[1::2]  # paths need not be grouped by output weight
     x = random_features((E, 2, F), L1, seed=0)
     y = random_features((E,), L2, seed=1)
     W = torch.randn(E, 1, len(p), F, generator=torch.Generator().manual_seed(2))

@@ -5,8 +5,8 @@ Each strategy is a plan built once from the exact terms of a
 about reuse; each plan chooses its own, and all of them give the same outputs and
 derivatives:
 
-- ``dense``: one zero-padded coupling block per output weight, applied by
-  ``einsum``; the reference.
+- ``dense``: one weighted ``einsum`` per output weight, including path and
+  sector sums; PyTorch chooses the contraction order.
 - ``shared``: each distinct product x[a] y[b] is formed once
   (`natto.expression.share`), contracted with the coefficients of every path, and
   scaled by the path weights.
@@ -69,7 +69,7 @@ class EdgePlan(typing.Protocol):
 
     def __call__(self, x: Tensor, y: Tensor, W: Tensor) -> Tensor: ...
 
-    def multiplications(self) -> dict[str, int]: ...
+    def multiplications(self) -> dict[str, int] | None: ...
 
 
 class AtomPlan(typing.Protocol):
@@ -83,7 +83,7 @@ class AtomPlan(typing.Protocol):
         self, x: Tensor, y: Tensor, W: Tensor, index: Tensor | None
     ) -> Tensor: ...
 
-    def multiplications(self) -> dict[str, int]: ...
+    def multiplications(self) -> dict[str, int] | None: ...
 
 
 class EdgePlanFactory(typing.Protocol):
@@ -150,94 +150,122 @@ class _PartialSums(nn.Module):
         return math.prod(self.coefficients.exact("A", torch.zeros(())).shape)
 
 
-class _DensePlan(_PartialSums):
-    """The reference: one zero-padded coupling block per output weight.
+class _DensePlan(nn.Module):
+    """Grouped weighted einsums over compact coupling blocks.
 
-    The block of output weight l3 holds the compact couplings of its Np paths at
-    their input weights, shape (Np, 2 l3 + 1, W1, W2). Each block is applied by
-    two pairwise contractions in an order chosen when the plan is built (see
-    `_dense_order`). Every (path, output component) is a row, zeros included, and
-    the weighted rows of a block are summed over its paths.
+    Each output weight is evaluated in one einsum, including path weights and
+    sector routing. PyTorch chooses the contraction order.
     """
 
-    def __init__(self, expr: TPExpression, L3: list[int], channel_y: bool = False):
+    requires_identical_inputs = False
+
+    def __init__(
+        self,
+        expr: TPExpression,
+        L3: list[int],
+        *,
+        channel_y: bool = False,
+        parity: bool = False,
+        Nz: int = 1,
+    ):
         super().__init__()
-        self.channel_y = channel_y
-        W1, W2 = self.widths = width(expr.L1), width(expr.L2)
+        self.channel_y, self.parity, self.Nz = channel_y, parity, Nz
         self.coefficients = ExactBuffers()
-        self.sizes = []  # (Np, 2 l3 + 1) of each output weight
-        self.orders = []  # the contraction order of each block with paths
-        row_path = []
-        for l3 in L3:
+        self.blocks = []
+        self.path_slices = []
+        W1, W2 = width(expr.L1), width(expr.L2)
+        for g, l3 in enumerate(L3):
             group = [p for p, path in enumerate(expr.paths) if path[2] == l3]
-            self.sizes.append((len(group), 2 * l3 + 1))
+            size = 2 * l3 + 1
+            self.blocks.append((len(group), size))
+            contiguous = bool(group) and group == list(range(group[0], group[-1] + 1))
+            self.path_slices.append(
+                slice(group[0], group[-1] + 1) if contiguous else None
+            )
             if not group:
                 continue
-            H = np.zeros((len(group), 2 * l3 + 1, W1, W2))
-            for n, p in enumerate(group):
-                l1, l2, _ = expr.paths[p]
+            H = np.zeros((len(group), size, W1, W2))
+            for n, path in enumerate(group):
+                l1, l2, _ = expr.paths[path]
                 H[n, :, rank_slice(l1), rank_slice(l2)] = coupling(l1, l2, l3)
-                row_path.extend([p] * (2 * l3 + 1))
-            self.coefficients.register_exact(f"H{len(self.sizes) - 1}", H)
-            self.orders.append(_dense_order(H.shape[0] * H.shape[1], W1, W2, channel_y))
-        self.register_buffer("row_path", _indices(row_path), persistent=False)
+            self.coefficients.register_exact(f"H{g}", H)
+            if not contiguous:
+                self.register_buffer(f"paths{g}", _indices(group), persistent=False)
+            if parity:
+                route = torch.zeros(2, 2, len(group))
+                for n, path in enumerate(group):
+                    odd = expr.paths[path][1] % 2
+                    for sector in range(2):
+                        route[sector ^ odd, sector, n] = 1
+                self.register_buffer(f"route{g}", route, persistent=False)
+        if channel_y and Nz == 2:
+            self.register_buffer(
+                "sectors",
+                torch.tensor([[[1.0, 0.0], [0.0, 1.0]], [[0.0, 1.0], [1.0, 0.0]]]),
+                persistent=False,
+            )
 
-    def partial(self, x: Tensor, y: Tensor, W: Tensor, index=None) -> Tensor:
-        blocks = [g for g, (n, _) in enumerate(self.sizes) if n]
-        S = torch.cat(
-            [
-                self._contract(self.coefficients.exact(f"H{g}", x), x, y, order)
-                for g, order in zip(blocks, self.orders)
-            ],
-            dim=-1,
-        )  # (..., S, F, rows)
-
-        return S * _row_weights(W, self.row_path, index)
-
-    def _contract(self, H: Tensor, x: Tensor, y: Tensor, order: str) -> Tensor:
-        """One block (p, a, W1, W2) to rows (..., F, p a), in the given order."""
-        if order == "outer":
-            yc = y[..., None, :] if self.channel_y else y[..., None, None, None, :]
-            P = (x[..., :, None] * yc).flatten(-2)  # (..., F, W1 W2)
-
-            return P @ H.flatten(2).flatten(0, 1).T
+    def forward(
+        self, x: Tensor, y: Tensor, W: Tensor, index: Tensor | None = None
+    ) -> Tensor:
+        W = _gather(W, index)
         if self.channel_y:
-            rules = {
-                "x": ("pabc, ...Fb -> ...Fpac", "...Fpac, ...Fc -> ...Fpa"),
-                "y": ("pabc, ...Fc -> ...Fpab", "...Fpab, ...Fb -> ...Fpa"),
-            }
+            batch = torch.broadcast_shapes(
+                x.shape[:-3], y.shape[:-3], W.shape[: -(2 if self.Nz == 1 else 4)]
+            )
+            sectors = self.Nz
         else:
-            rules = {
-                "x": ("pabc, ...SFb -> ...SFpac", "...SFpac, ...c -> ...SFpa"),
-                "y": ("pabc, ...c -> ...pab", "...pab, ...SFb -> ...SFpa"),
-            }
-        first, second = rules[order]
-        T = torch.einsum(first, H, x if order == "x" else y)
-
-        return torch.einsum(second, T, y if order == "x" else x).flatten(-2)
-
-    def multiplications(self) -> dict[str, int]:
-        W1, W2 = self.widths
-        channel = row = 0
-        blocks = [n * m for n, m in self.sizes if n]
-        for R, order in zip(blocks, self.orders):
-            c, r, _ = _dense_costs(R, W1, W2, self.channel_y)[order]
-            channel, row = channel + c + R, row + r  # R: the path weights
-
-        return dict(channel=channel, row=row, forward=0)
-
-    def combine(self, S: Tensor) -> Tensor:
-        """Rows (..., F, rows) to outputs: a sum over the paths of each block."""
-        out, start = [], 0
-        for n, m in self.sizes:
-            if n:
-                block = S[..., start : start + n * m]
-                out.append(block.unflatten(-1, (n, m)).sum(-2))
-                start += n * m
+            batch = torch.broadcast_shapes(x.shape[:-3], y.shape[:-1], W.shape[:-3])
+            sectors = max(x.shape[-3], W.shape[-3])
+        output_sectors = 2 if self.parity else sectors
+        result = []
+        for g, (paths, size) in enumerate(self.blocks):
+            if not paths:
+                result.append(x.new_zeros((*batch, output_sectors, x.shape[-2], size)))
+                continue
+            H = self.coefficients.exact(f"H{g}", x)
+            selection = self.path_slices[g]
+            if selection is None:
+                weights = W.index_select(-2, getattr(self, f"paths{g}"))
             else:
-                out.append(S.new_zeros(S.shape[:-1] + (m,)))
+                weights = W[..., selection, :]
+            if self.channel_y and self.Nz == 2:
+                out = torch.einsum(
+                    "def,pabc,...efpF,...eFb,...fFc->...dFa",
+                    self.sectors.to(x),
+                    H,
+                    weights,
+                    x,
+                    y,
+                )
+            elif self.channel_y:
+                out = torch.einsum("pabc,...pF,...sFb,...sFc->...sFa", H, weights, x, y)
+            elif self.parity:
+                route = getattr(self, f"route{g}")[:, :sectors].to(x)
+                out = torch.einsum(
+                    "dep,pabc,...epF,...eFb,...c->...dFa", route, H, weights, x, y
+                )
+            else:
+                out = torch.einsum("pabc,...spF,...sFb,...c->...sFa", H, weights, x, y)
+            result.append(out)
 
-        return torch.cat(out, dim=-1)
+        return torch.cat(result, dim=-1)
+
+    def multiplications(self) -> None:
+        """The weighted einsum's work depends on PyTorch's contraction planner."""
+        return None
+
+
+def _dense_edge(
+    expr: TPExpression, L3: list[int], parity: bool, backend: Backend
+) -> EdgePlan:
+    return _DensePlan(expr, L3, parity=parity)
+
+
+def _dense_atom(
+    expr: TPExpression, L3: list[int], Nz: int, backend: Backend
+) -> AtomPlan:
+    return _DensePlan(expr, L3, channel_y=True, Nz=Nz)
 
 
 class _ProductPlan(_PartialSums):
@@ -510,42 +538,6 @@ class _EdgeFramePlan(_PartialSums):
         return dict(channel=channel, row=row, forward=0)
 
 
-#: The channel count at which `_dense_order` weighs per-channel against per-edge work
-TYPICAL_CHANNELS = 64
-
-
-def _dense_costs(R: int, W1: int, W2: int, channel_y: bool) -> dict:
-    """Per order of a dense block with R rows: multiplications per channel, per
-    batch row, and the largest intermediate per batch row at ``TYPICAL_CHANNELS``.
-
-    ``x``: the block with x, then y. ``y``: the block with y, then x; without a
-    channel in y the first product is once per batch row. ``outer``: x[a] y[b] for
-    every a, b, then one matrix product with the block.
-    """
-    F = TYPICAL_CHANNELS
-    y_row = not channel_y
-
-    return {
-        "x": (R * W1 * W2 + R * W2, 0, F * R * W2),
-        "y": (
-            R * W1 + (0 if y_row else R * W1 * W2),
-            R * W1 * W2 if y_row else 0,
-            R * W1 * (1 if y_row else F),
-        ),
-        "outer": (W1 * W2 + R * W1 * W2, 0, F * W1 * W2),
-    }
-
-
-def _dense_order(R: int, W1: int, W2: int, channel_y: bool) -> str:
-    """The order of least multiplications plus intermediate size, at
-    ``TYPICAL_CHANNELS``; ties go to the first of x, y, outer."""
-    costs = _dense_costs(R, W1, W2, channel_y)
-
-    return min(
-        costs, key=lambda k: TYPICAL_CHANNELS * costs[k][0] + costs[k][1] + costs[k][2]
-    )
-
-
 def _rows(expr: TPExpression, L3: list[int]):
     """Rows of nonzero (path, output component) sums and the output columns."""
     offsets, size = {}, 0
@@ -704,7 +696,7 @@ def _channel_y(sums: type[_PartialSums]) -> _SumsFactory:
 
 #: Edge TP strategies by name
 EDGE_STRATEGIES: dict[str, EdgePlanFactory] = {
-    "dense": _edge(_DensePlan),
+    "dense": _dense_edge,
     "shared": _edge(_ProductPlan),
     "harmonic_first": _edge(_HarmonicFirstPlan),
     "edge_frame": _edge(_EdgeFramePlan),
@@ -713,7 +705,7 @@ EDGE_STRATEGIES: dict[str, EdgePlanFactory] = {
 
 #: Atom TP strategies by name
 ATOM_STRATEGIES: dict[str, AtomPlanFactory] = {
-    "dense": _atom(_channel_y(_DensePlan)),
+    "dense": _dense_atom,
     "shared": _atom(_channel_y(_ProductPlan)),
     "folded": _atom(_FoldedPlan),
     "self": _self(_channel_y(_ProductPlan)),
