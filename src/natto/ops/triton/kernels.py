@@ -21,16 +21,21 @@ from natto.ops.gpu import _selected_schedule, _use_harmonic
 @triton.jit
 def _contract_kernel(
     Out, A, B, C, rows_out, rows_a, rows_b, rows_c, idx_a, idx_b, idx_c, coef,
-    start, num_comp, num_events, F,
+    start, permutation, offsets, num_comp, num_events, F,
     so_r, so_f, so_k, sa_r, sa_f, sa_k, sb_r, sb_f, sb_k, sc_r, sc_f, sc_k,
     OUT_CHANNEL: tl.constexpr, ATOMIC: tl.constexpr, EVENTS: tl.constexpr,
-    BLOCK: tl.constexpr,
+    BLOCK: tl.constexpr, GROUPED: tl.constexpr,
 ):  # fmt: skip
     """Out[r_out, f, o] (+)= sum_events sum_n k A[r_a, f, ia] B[r_b, f, ib] C[r_c, f, ic]
     over the terms n of component o; without OUT_CHANNEL, summed over f too."""
-    e0 = tl.program_id(0) * EVENTS
-    e1 = tl.minimum(e0 + EVENTS, num_events)
-    r_out = tl.load(rows_out + e0).to(tl.int64)  # the same for every event here
+    if GROUPED:
+        r_out = tl.program_id(0)
+        e0 = tl.load(offsets + r_out)
+        e1 = tl.load(offsets + r_out + 1)
+    else:
+        e0 = tl.program_id(0) * EVENTS
+        e1 = tl.minimum(e0 + EVENTS, num_events)
+        r_out = tl.load(rows_out + e0).to(tl.int64)
     if OUT_CHANNEL:
         f = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
         f_blocks = 1
@@ -44,7 +49,8 @@ def _contract_kernel(
         for fb in range(f_blocks):
             ff = f + fb * BLOCK
             mask = ff < F
-            for ev in range(e0, e1):
+            for position in range(e0, e1):
+                ev = tl.load(permutation + position) if GROUPED else position
                 a_base = A + tl.load(rows_a + ev).to(tl.int64) * sa_r + ff * sa_f
                 b_base = B + tl.load(rows_b + ev).to(tl.int64) * sb_r + ff * sb_f
                 c_base = C + tl.load(rows_c + ev).to(tl.int64) * sc_r + ff * sc_f
@@ -124,16 +130,27 @@ def contract(
     channel_blocks = (
         triton.cdiv(num_channels, schedule.block_f) if slots[out].channel else 1
     )
-    grid = (triton.cdiv(op.num_events, block), channel_blocks)
+    grouped = (
+        schedule.algorithm == "receiver"
+        and out == "g"
+        and isinstance(out_rows, torch.Tensor)
+    )
+    permutation, offsets = rows[out], rows[out]  # unused in the direct kernel
+    if grouped:
+        permutation, offsets = _receiver_groups(op)
+    programs = slots[out].num_rows if grouped else triton.cdiv(op.num_events, block)
+    grid = (programs, channel_blocks)
     a, b, c = (tensors[s] for s in inputs)
     # One warp covers the 32-channel tile without idle warps.
     _contract_kernel[grid](
         result, a, b, c, rows[out], rows[inputs[0]], rows[inputs[1]], rows[inputs[2]],
         index[inputs[0]], index[inputs[1]], index[inputs[2]], coef, start,
-        output_width, op.num_events, num_channels, *_strides(slots[out], result),
+        permutation, offsets, output_width, op.num_events, num_channels,
+        *_strides(slots[out], result),
         *_strides(slots[inputs[0]], a), *_strides(slots[inputs[1]], b),
         *_strides(slots[inputs[2]], c),
-        OUT_CHANNEL=slots[out].channel, ATOMIC=out_rows is not Rows.IDENTITY,
+        OUT_CHANNEL=slots[out].channel,
+        ATOMIC=not grouped and out_rows is not Rows.IDENTITY, GROUPED=grouped,
         EVENTS=block, BLOCK=schedule.block_f, num_warps=schedule.num_warps,
     )  # fmt: skip
 
@@ -167,3 +184,19 @@ def _strides(slot, tensor):
         return tensor.stride(0), tensor.stride(1), tensor.stride(2)
 
     return tensor.stride(0), 0, tensor.stride(1)
+
+
+def _receiver_groups(op):
+    # Metadata belongs to this autograd graph, never a process-wide graph cache.
+    # Preserve original event indices so edge inputs and their gradients retain
+    # their original order. Reuse the same permutation in higher derivatives.
+    groups = getattr(op, "_receiver_groups", None)
+    if groups is None:
+        rows = op.slots["g"].rows
+        permutation = torch.argsort(rows, stable=True)
+        boundaries = torch.arange(op.slots["g"].num_rows + 1, device=rows.device)
+        offsets = torch.searchsorted(rows[permutation], boundaries)
+        groups = permutation, offsets
+        op._receiver_groups = groups
+
+    return groups

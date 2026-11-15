@@ -189,3 +189,58 @@ def test_graph_sizes_and_strides_reuse_kernel(monkeypatch, varying, harmonic):
             assert pointers[-1] == [t.data_ptr() for t in inputs.values()]
         assert all(kernel is compiled[0] for kernel in compiled)
         assert all(pointer == prepared[0] for pointer in prepared)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("events", [0, 137])
+def test_receiver_grouped_derivatives(events):
+    """Unsorted, uneven receivers preserve strided inputs and second derivatives."""
+    pytest.importorskip("triton")
+    from natto.ops import TritonSchedule, gpu_execution
+
+    torch.manual_seed(23)
+    channels, atoms = 40, 31
+    table = TermTable(
+        [(0, 0, 0, 0, 0.5), (0, 1, 1, 1, -0.25), (1, 0, 1, 0, 0.75)],
+        dict(q=3, a=3, b=3, c=3),
+    ).to(device="cuda", dtype=torch.float32)
+    receiver = torch.randint(0, atoms - 1, (events,), device="cuda")
+    receiver[: events // 2] = 0
+    slots = dict(
+        g=Slot(receiver, atoms),
+        x=Slot(torch.randint(atoms, (events,), device="cuda"), atoms),
+        w=Slot(Rows.IDENTITY, events),
+        y=Slot(Rows.IDENTITY, events, channel=False),
+    )
+    values = {
+        name: torch.randn(
+            (slot.num_rows, channels, 6) if slot.channel else (slot.num_rows, 6),
+            device="cuda",
+            dtype=torch.float32,
+        )[..., ::2].requires_grad_()
+        for name, slot in slots.items()
+        if name != "g"
+    }
+
+    def evaluate(op, inputs):
+        result = op("g", **inputs)
+        first = torch.autograd.grad(
+            result.square().mean(), tuple(inputs.values()), create_graph=True
+        )
+        second = torch.autograd.grad(
+            sum(value.sum() for value in first), tuple(inputs.values())
+        )
+
+        return (result, *first, *second)
+
+    oracle = Contraction(copy.deepcopy(table).double(), events, slots, TorchBackend())
+    promoted = {
+        name: value.detach().double().requires_grad_() for name, value in values.items()
+    }
+    accurate = evaluate(oracle, promoted)
+    reference = evaluate(Contraction(table, events, slots, TorchBackend()), values)
+    op = Contraction(table, events, slots, select_backend("triton"))
+    with gpu_execution(triton=TritonSchedule(algorithm="receiver")):
+        actual = evaluate(op, values)
+    check_gpu_precision(reference, accurate)
+    check_gpu_precision(actual, accurate)

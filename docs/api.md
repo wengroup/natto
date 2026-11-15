@@ -137,6 +137,34 @@ strategy. A manual backend schedule takes precedence over a profile. Harmonic
 execution requires a channel-free harmonic input; atom and harmonic-output
 contractions retain direct execution.
 
+Triton additionally accepts `TritonSchedule(algorithm="receiver")` as an explicit
+experiment. Indexed `g` outputs group events by receiver and accumulate locally
+before writing; all other outputs use direct execution. Inputs keep their original
+edge order. Sorting and offsets are prepared inside the contraction call and reused
+within its autograd graph, including higher derivatives. They are not cached across
+model calls or neighbor-list updates. This option does not change the default and
+is not included in automatic candidate enumeration; compare whole-model runtime
+and peak memory with `algorithm="direct"`, including preparation costs.
+
+The first RTX 5090 pilot (2026-11-15, job 17504) passed irregular/empty-graph
+first- and second-derivative checks and two-/three-layer whole-model acceptance.
+For 1,000-atom NaCl, 128 channels and two layers, three paired process trials
+(5 warmups, 20 timed steps each) gave these medians of trial medians, in ms:
+
+| Maximum rank | Workload | Direct | Receiver grouped |
+| --- | --- | ---: | ---: |
+| 2 | Energy + forces | 13.72 | 13.67 |
+| 2 | Training | 46.21 | 42.86 |
+| 3 | Energy + forces | 28.85 | 26.92 |
+| 3 | Training | 116.31 | 106.69 |
+
+Peak allocated memory increased by less than 1 MiB. These measurements include
+receiver metadata construction on every model call and exclude neighbor
+construction, compilation and warmup. They establish a benefit for this pilot,
+not a portable default. Reproducible source snapshots, submission scripts,
+acceptance logs and raw JSONL are in
+`/home/mjwen/playground/carnet_dev/261115-receiver-pilot/`.
+
 Tune explicitly using `python -m natto.ops.tune --backend triton --out gpu-profile.json`
 (or `tilelang`), or wrap a representative workload in `tune_gpu("gpu-profile.json")`.
 Include first and second derivatives to cover inference and force training.

@@ -28,6 +28,8 @@ class TritonSchedule:
         shared_events: Events reduced per shared output row: 32, 64 or 128.
         algorithm: ``default`` follows the operator strategy; ``direct`` or
             ``harmonic`` overrides it where harmonic reuse is applicable.
+            ``receiver`` experimentally groups indexed g outputs; other outputs
+            use direct execution. Group preparation is included in the call.
     """
 
     block_f: int = 32
@@ -345,8 +347,11 @@ def _validate(schedule, choices):
         value = getattr(schedule, name)
         if type(value) is not int or value not in allowed:
             raise ValueError(f"{name} must be one of {allowed}")
-    if schedule.algorithm not in ("default", "direct", "harmonic"):
-        raise ValueError("algorithm must be default, direct or harmonic")
+    algorithms = ("default", "direct", "harmonic")
+    if isinstance(schedule, TritonSchedule):
+        algorithms += ("receiver",)
+    if schedule.algorithm not in algorithms:
+        raise ValueError(f"algorithm must be one of {algorithms}")
 
 
 def _digest(value):
