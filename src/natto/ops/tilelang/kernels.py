@@ -12,7 +12,12 @@ import tilelang.language as T
 import torch
 
 from natto.ops.fused import INDEX, SLOTS, Contraction, Rows, SlotName
-from natto.ops.gpu import _selected_schedule, _use_harmonic
+from natto.ops.gpu import (
+    _receiver_groups,
+    _selected_schedule,
+    _use_harmonic,
+    _use_receiver,
+)
 
 
 def contract(
@@ -62,6 +67,10 @@ def contract(
     groups = op.harmonic_groups(out) if _use_harmonic(schedule, op) else None
     if groups is not None:
         _launch_harmonic(op, out, values, maps, target, groups, channels, schedule)
+
+        return result
+    if _use_receiver(schedule, op, out):
+        _launch_receiver(op, out, values, maps, target, channels, schedule)
 
         return result
     indices = getattr(table, f"indices_{INDEX[out]}")
@@ -116,6 +125,36 @@ def _launch_harmonic(op, out, values, maps, target, groups, channels, schedule):
         groups.harmonic_index,
         groups.exact("coef", values[0]),
         groups.output_start,
+        target,
+    )
+
+
+def _launch_receiver(op, out, values, maps, target, channels, schedule):
+    """Reduce incoming event tiles within a receiver-owned block."""
+    from natto.ops.tilelang.receiver import kernel
+
+    permutation, offsets = _receiver_groups(op)
+    execute = kernel(
+        tuple(values[0].shape[1:]),
+        tuple(values[1].shape[1:]),
+        tuple(values[2].shape[1:]),
+        tuple(target.shape[1:]),
+        channels,
+        len(op.table),
+        str(target.dtype).removeprefix("torch."),
+        op.slots[out].channel,
+        schedule.block_e,
+        schedule.block_f,
+        schedule.threads,
+    )
+    execute(
+        *values,
+        maps,
+        getattr(op.table, f"indices_{INDEX[out]}"),
+        op.table.exact(f"coef_{INDEX[out]}", values[0]),
+        getattr(op.table, f"start_{INDEX[out]}"),
+        permutation,
+        offsets,
         target,
     )
 

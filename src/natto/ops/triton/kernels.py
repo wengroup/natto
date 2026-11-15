@@ -15,7 +15,12 @@ import triton
 import triton.language as tl
 
 from natto.ops.fused import INDEX, SLOTS, Contraction, Rows, Slot, SlotName
-from natto.ops.gpu import _selected_schedule, _use_harmonic
+from natto.ops.gpu import (
+    _receiver_groups,
+    _selected_schedule,
+    _use_harmonic,
+    _use_receiver,
+)
 
 
 @triton.jit
@@ -130,11 +135,7 @@ def contract(
     channel_blocks = (
         triton.cdiv(num_channels, schedule.block_f) if slots[out].channel else 1
     )
-    grouped = (
-        schedule.algorithm == "receiver"
-        and out == "g"
-        and isinstance(out_rows, torch.Tensor)
-    )
+    grouped = _use_receiver(schedule, op, out)
     permutation, offsets = rows[out], rows[out]  # unused in the direct kernel
     if grouped:
         permutation, offsets = _receiver_groups(op)
@@ -184,19 +185,3 @@ def _strides(slot, tensor):
         return tensor.stride(0), tensor.stride(1), tensor.stride(2)
 
     return tensor.stride(0), 0, tensor.stride(1)
-
-
-def _receiver_groups(op):
-    # Metadata belongs to this autograd graph, never a process-wide graph cache.
-    # Preserve original event indices so edge inputs and their gradients retain
-    # their original order. Reuse the same permutation in higher derivatives.
-    groups = getattr(op, "_receiver_groups", None)
-    if groups is None:
-        rows = op.slots["g"].rows
-        permutation = torch.argsort(rows, stable=True)
-        boundaries = torch.arange(op.slots["g"].num_rows + 1, device=rows.device)
-        offsets = torch.searchsorted(rows[permutation], boundaries)
-        groups = permutation, offsets
-        op._receiver_groups = groups
-
-    return groups

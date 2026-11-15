@@ -193,10 +193,12 @@ def test_graph_sizes_and_strides_reuse_kernel(monkeypatch, varying, harmonic):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("events", [0, 137])
-def test_receiver_grouped_derivatives(events):
+@pytest.mark.parametrize("backend", ["triton", "tilelang"])
+@pytest.mark.parametrize("out_channel", [True, False])
+def test_receiver_grouped_derivatives(events, backend, out_channel):
     """Unsorted, uneven receivers preserve strided inputs and second derivatives."""
-    pytest.importorskip("triton")
-    from natto.ops import TritonSchedule, gpu_execution
+    pytest.importorskip(backend)
+    from natto.ops import TileLangSchedule, TritonSchedule, gpu_execution
 
     torch.manual_seed(23)
     channels, atoms = 40, 31
@@ -207,7 +209,7 @@ def test_receiver_grouped_derivatives(events):
     receiver = torch.randint(0, atoms - 1, (events,), device="cuda")
     receiver[: events // 2] = 0
     slots = dict(
-        g=Slot(receiver, atoms),
+        g=Slot(receiver, atoms, channel=out_channel),
         x=Slot(torch.randint(atoms, (events,), device="cuda"), atoms),
         w=Slot(Rows.IDENTITY, events),
         y=Slot(Rows.IDENTITY, events, channel=False),
@@ -239,8 +241,9 @@ def test_receiver_grouped_derivatives(events):
     }
     accurate = evaluate(oracle, promoted)
     reference = evaluate(Contraction(table, events, slots, TorchBackend()), values)
-    op = Contraction(table, events, slots, select_backend("triton"))
-    with gpu_execution(triton=TritonSchedule(algorithm="receiver")):
+    op = Contraction(table, events, slots, select_backend(backend))
+    schedule = TritonSchedule if backend == "triton" else TileLangSchedule
+    with gpu_execution(**{backend: schedule(algorithm="receiver")}):
         actual = evaluate(op, values)
     check_gpu_precision(reference, accurate)
     check_gpu_precision(actual, accurate)

@@ -137,14 +137,17 @@ strategy. A manual backend schedule takes precedence over a profile. Harmonic
 execution requires a channel-free harmonic input; atom and harmonic-output
 contractions retain direct execution.
 
-Triton additionally accepts `TritonSchedule(algorithm="receiver")` as an explicit
-experiment. Indexed `g` outputs group events by receiver and accumulate locally
+Both backends additionally accept `algorithm="receiver"` in their schedule as
+an explicit experiment. Indexed `g` outputs group events by receiver and accumulate locally
 before writing; all other outputs use direct execution. Inputs keep their original
 edge order. Sorting and offsets are prepared inside the contraction call and reused
 within its autograd graph, including higher derivatives. They are not cached across
 model calls or neighbor-list updates. This option does not change the default and
 is not included in automatic candidate enumeration; compare whole-model runtime
 and peak memory with `algorithm="direct"`, including preparation costs.
+TileLang processes `block_e` incoming events concurrently, reduces their
+contributions inside the receiver-owned block, and uses the same prepared
+permutation and offsets as Triton.
 
 The first RTX 5090 pilot (2026-11-15, job 17504) passed irregular/empty-graph
 first- and second-derivative checks and two-/three-layer whole-model acceptance.
@@ -164,6 +167,32 @@ construction, compilation and warmup. They establish a benefit for this pilot,
 not a portable default. Reproducible source snapshots, submission scripts,
 acceptance logs and raw JSONL are in
 `/home/mjwen/playground/carnet_dev/261115-receiver-pilot/`.
+
+The corresponding TileLang pilot (job 17506) passed eight operator checks across
+both backends and two whole-model acceptance cases. Its initial receiver schedule
+used four incoming events, 32 channels and 128 threads. On the same workload and
+three-trial protocol, it was slower than direct TileLang:
+
+| Maximum rank | Workload | Direct | Receiver grouped |
+| --- | --- | ---: | ---: |
+| 2 | Energy + forces | 15.91 | 17.84 |
+| 2 | Training | 51.86 | 58.39 |
+| 3 | Energy + forces | 40.22 | 46.97 |
+| 3 | Training | 153.38 | 180.82 |
+
+The additional peak allocation was approximately 0.50 MiB. TileLang receiver
+execution remains an experiment, with no default change or speedup claim.
+Its source snapshots, acceptance evidence and paired JSONL are under
+`/home/mjwen/playground/carnet_dev/261115-tilelang-receiver-pilot/`.
+
+A receiver-only schedule screen (jobs 17507/17508) kept other contractions at
+ordinary direct settings. One event with 32 channels and 64 threads was slower
+at both ranks. Three other variants did not finish compiling within the pilot
+budget at L=2: `(block_e, block_f, threads)` of `(4, 32, 64)`, `(8, 32, 128)`
+and `(4, 64, 128)`. They are unmeasured, not numerical failures, and were not
+retried at L=3. See `screen-cases.jsonl`, `screen-result.jsonl` and compiler logs.
+This supports retaining direct TileLang for the measured workloads; it does not
+rule out a better receiver layout or compiler configuration.
 
 Tune explicitly using `python -m natto.ops.tune --backend triton --out gpu-profile.json`
 (or `tilelang`), or wrap a representative workload in `tune_gpu("gpu-profile.json")`.

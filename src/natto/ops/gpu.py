@@ -56,7 +56,8 @@ class TileLangSchedule:
         threads: Threads per block: 64 or 128; at least block_f so every reduced
             channel has a physical writer.
         shared_events: Events reduced per shared output row: 16, 32 or 64.
-        algorithm: ``default``, ``direct`` or ``harmonic``, as in TritonSchedule.
+        algorithm: ``default``, ``direct``, ``harmonic`` or ``receiver``, as in
+            TritonSchedule. Receiver groups use block_e incoming events per tile.
     """
 
     block_e: int = 4
@@ -248,6 +249,30 @@ def _use_harmonic(schedule, op):
     )
 
 
+def _use_receiver(schedule, op, out):
+    return (
+        schedule.algorithm == "receiver"
+        and out == "g"
+        and isinstance(op.slots[out].rows, torch.Tensor)
+    )
+
+
+def _receiver_groups(op):
+    # Metadata belongs to this autograd graph, never a process-wide graph cache.
+    # Preserve original event indices so edge inputs and their gradients retain
+    # their original order. Reuse the same permutation in higher derivatives.
+    groups = getattr(op, "_receiver_groups", None)
+    if groups is None:
+        rows = op.slots["g"].rows
+        permutation = torch.argsort(rows, stable=True)
+        boundaries = torch.arange(op.slots["g"].num_rows + 1, device=rows.device)
+        offsets = torch.searchsorted(rows[permutation], boundaries)
+        groups = permutation, offsets
+        op._receiver_groups = groups
+
+    return groups
+
+
 def _workload_key(backend, op, out, tensors):
     from natto.ops.fused import SLOTS, Rows
 
@@ -328,6 +353,7 @@ def _kernel_revision():
         "triton/harmonic.py",
         "tilelang/kernels.py",
         "tilelang/harmonic.py",
+        "tilelang/receiver.py",
     )
 
     return hashlib.sha256(
@@ -347,9 +373,7 @@ def _validate(schedule, choices):
         value = getattr(schedule, name)
         if type(value) is not int or value not in allowed:
             raise ValueError(f"{name} must be one of {allowed}")
-    algorithms = ("default", "direct", "harmonic")
-    if isinstance(schedule, TritonSchedule):
-        algorithms += ("receiver",)
+    algorithms = ("default", "direct", "harmonic", "receiver")
     if schedule.algorithm not in algorithms:
         raise ValueError(f"algorithm must be one of {algorithms}")
 
