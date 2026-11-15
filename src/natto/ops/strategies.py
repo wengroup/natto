@@ -37,6 +37,7 @@ plans and the self-product plan implement the interfaces directly.
 
 import math
 import typing
+from functools import partial
 
 import numpy as np
 import torch
@@ -701,6 +702,7 @@ EDGE_STRATEGIES: dict[str, EdgePlanFactory] = {
     "harmonic_first": _edge(_HarmonicFirstPlan),
     "edge_frame": _edge(_EdgeFramePlan),
     "fused": FusedEdge,
+    "fused_harmonic": partial(FusedEdge, harmonic=True),
 }
 
 #: Atom TP strategies by name

@@ -41,11 +41,14 @@ class EdgeTP(nn.Module):
             gives zeros.
         strategy: One of ``EDGE_STRATEGIES``. ``edge_frame`` needs y to be the
             harmonics of a unit vector, as made by `natto.ops.Harmonics`.
+            ``fused`` uses direct contraction; ``fused_harmonic`` opts into
+            channel-shared harmonic contraction on either GPU backend. On
+            PyTorch both use the direct reference.
         parity: Route sectors by the parity of l2, as above.
-        backend: Where ``fused`` runs: ``torch``, ``triton`` or ``tilelang``.
+        backend: Where the fused strategies run: ``torch``, ``triton`` or ``tilelang``.
             GPU backends require their optional compiler at construction and
             CUDA inputs on each call. See `natto.ops.fused.select_backend`.
-        chunk: For ``fused`` on PyTorch, the target number of (row, channel,
+        chunk: For the fused strategies on PyTorch, the target number of (row, channel,
             term) products per step, at least one row; see
             `natto.ops.fused.TorchBackend`.
 

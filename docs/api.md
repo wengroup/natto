@@ -83,9 +83,9 @@ Z2 grading where sector 1 is odd), F channels, and the compact layout.
 | `edge_frame(n)` | a smooth rotation `Q` with `Q n = x` for each unit vector `n`, on two charts |
 | `EdgeTP(paths, L1, L2, L3, strategy="dense", parity=False, backend="torch", chunk=2**24)` | module: `forward(x, y, W)`, x `(..., S, F, W1)`, y `(..., W2)` without channels, path weights `W (..., S or 1, P, F)`; with `parity`, path p routes sector e to e XOR (l2 mod 2) |
 | `AtomTP(paths, L1, L2, L3, strategy="dense", Nz=1, backend="torch", chunk=2**24)` | module: `forward(x, y, W, index=None)`, x and y `(..., Nz, F, W)`, `W (P, F)` or `(2, 2, P, F)`, or a table of them that `index` selects per row |
-| `EDGE_STRATEGIES`, `ATOM_STRATEGIES` | the evaluation strategies by name: `dense`, `shared`, `harmonic_first`, `edge_frame`, `fused`; `dense`, `shared`, `folded`, `self`, `self_folded`, `fused` |
+| `EDGE_STRATEGIES`, `ATOM_STRATEGIES` | the evaluation strategies by name: `dense`, `shared`, `harmonic_first`, `edge_frame`, `fused`, `fused_harmonic`; `dense`, `shared`, `folded`, `self`, `self_folded`, `fused` |
 | `GENERAL_STRATEGY` | for each atom strategy, the one to use when y is not x |
-| `MessageTP(paths, L1, L2, L3, strategy="dense", parity=False, backend="torch", chunk=2**24)` | module: `forward(x, y, W, sender, receiver, num_receivers)`, the edge TP of the sender features `x[sender]` summed onto receivers; `strategy` is an edge strategy: `fused` forms neither the gathered features nor the messages, the others gather, apply `EdgeTP` and scatter |
+| `MessageTP(paths, L1, L2, L3, strategy="dense", parity=False, backend="torch", chunk=2**24)` | module: `forward(x, y, W, sender, receiver, num_receivers)`, the edge TP of the sender features `x[sender]` summed onto receivers; `strategy` is an edge strategy: both fused strategies form neither the gathered features nor the messages, the others gather, apply `EdgeTP` and scatter |
 | `natto.ops.fused.Contraction(table, num_events, slots, backend)` | the four-way contraction behind the `fused` strategies; `slots` declares per slot a `Slot(rows, num_rows, channel)`, with rows `Rows.IDENTITY`, `Rows.SINGLE` or an index tensor, and `backend` a `TorchBackend`, `TritonBackend` or `TileLangBackend`: every derivative of it is again one, so derivatives of any order use one operation, on PyTorch or one GPU kernel |
 | `MESSAGE_STRATEGIES` | the edge strategies |
 | backend, chunk | where `fused` runs, chosen when the operator is built (`natto.ops.fused.select_backend`): `torch` (default), `triton` or `tilelang`. GPU backends raise at construction without their optional compiler package and at call time on non-CUDA inputs. TileLang accepts float32 and float64; the recorded GPU acceptance below covers float32. `chunk` is the target number of (row, channel, term) products per PyTorch step, with one row as the minimum unit (so exceeded when channels × terms > chunk, and not a peak-memory bound); other strategies ignore both |
@@ -109,6 +109,37 @@ tensor of an extraction operator and of the natural projector, the ICT of an emb
 operator, `X` and `Y` of a coupling operator, and each copy of the unit vector of a
 harmonic operator.
 
+
+### Harmonic-first fused contractions
+
+The fused edge/message plan uses **direct contraction by default on both GPU
+backends** (`strategy="fused"`). Opt into harmonic-first explicitly with
+`strategy="fused_harmonic"` and either `backend="triton"` or `backend="tilelang"`.
+CarNet exposes the same choice as `edge_strategy="fused_harmonic"`; leave
+`atom_strategy="fused"`. The model's portable default remains dense PyTorch.
+On the PyTorch backend both fused strategies use the direct reference evaluation.
+This GPU option is distinct from the existing PyTorch `harmonic_first` strategy.
+
+At setup, terms sharing `(path, output component, input component)` are grouped.
+The kernel contracts those coefficients with the channel-free edge harmonic,
+then reuses the result across its channel tile. Channel-dependent path weights
+remain outside this intermediate. No graph-sized intermediate is stored;
+separate channel tiles recompute it. The harmonic-slot derivative and atom TP
+retain direct evaluation. Both low-level GPU implementations also accept
+`TermTable(..., harmonic=True)`.
+
+The modest measured TileLang benefit does not justify a hardware-independent
+default change. Keep harmonic-first opt-in for both backends and include it in
+future tuning. Harmonic-first GPU plans report no fixed multiplication count
+because reuse depends on channel tiling. Numerical tolerances are unchanged.
+
+The comparison is archived under
+`/home/mjwen/playground/carnet_dev/261115-harmonic-first-paired/`: NaCl with 1000
+atoms, L=2, 128 channels, two/three layers, three trials, model-only energy/force
+inference and training after warmup. TileLang reduced median runtime by roughly
+2--3%; Triton harmonic-first increased it by roughly 3--4%. Peak allocated memory
+was effectively unchanged. Both candidates passed 22 GPU operator, derivative,
+cache-reuse and model/integration checks. Broader hardware tuning remains open.
 
 ### TileLang backend
 

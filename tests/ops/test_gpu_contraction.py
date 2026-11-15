@@ -1,4 +1,4 @@
-"""GPU checks of reduction modes and derivative slots in the TileLang kernel."""
+"""GPU contraction checks shared by Triton and TileLang."""
 
 import copy
 
@@ -22,18 +22,22 @@ from .helpers import check_gpu_precision
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("shared_y", [False, True])
-def test_contraction_slots(dtype, shared_y):
+@pytest.mark.parametrize("backend", ["triton", "tilelang"])
+@pytest.mark.parametrize("harmonic", [False, True])
+def test_contraction_slots(dtype, shared_y, backend, harmonic):
     """Check every output slot, partial tiles, unused components and strided inputs."""
-    pytest.importorskip("tilelang")
+    pytest.importorskip(backend)
     events, channels = 35, 33
     table = TermTable(
         [
             (0, 0, 0, 0, 0.5),
+            (0, 0, 0, 1, -0.25),
             (1, 0, 1, 1, -0.75),
             (1, 1, 0, 1, 1.25),
             (2, 1, 1, 0, -2.0),
         ],
         dict(q=4, a=3, b=3, c=3),
+        harmonic=harmonic,
     ).to(device="cuda", dtype=dtype)
     slots = dict(
         g=Slot(Rows.IDENTITY, events),
@@ -56,7 +60,7 @@ def test_contraction_slots(dtype, shared_y):
             shape, device="cuda", dtype=dtype, generator=generator
         )[..., ::2].requires_grad_()
     reference = Contraction(table, events, slots, TorchBackend())
-    candidate = Contraction(table, events, slots, select_backend("tilelang"))
+    candidate = Contraction(table, events, slots, select_backend(backend))
     oracle = (
         Contraction(copy.deepcopy(table).double(), events, slots, TorchBackend())
         if dtype == torch.float32
@@ -116,32 +120,42 @@ def test_empty_contraction(events, empty_terms):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("varying", [False, True])
-def test_graph_sizes_and_strides_reuse_kernel(monkeypatch, varying):
-    """Changing graph sizes/layouts must neither compile again nor pack inputs."""
+@pytest.mark.parametrize("harmonic", [False, True])
+def test_graph_sizes_and_strides_reuse_kernel(monkeypatch, varying, harmonic):
+    """TileLang graph-size/layout changes must not recompile or pack inputs."""
     pytest.importorskip("tilelang")
+    from natto.ops.tilelang import harmonic as harmonic_kernels
     from natto.ops.tilelang import kernels
 
     factory = kernels._kernel
+    harmonic_factory = harmonic_kernels.kernel
     compiled = []
     pointers = []
     prepared = []
 
-    def tracked_factory(*args):
+    def tracked_factory(factory, *args):
         kernel = factory(*args)
         compiled.append(kernel)
 
         def launch(*buffers):
             pointers.append([t.data_ptr() for t in buffers[:3]])
-            prepared.append((buffers[4].data_ptr(), buffers[5].data_ptr()))
+            prepared.append(tuple(t.data_ptr() for t in buffers[4:-1]))
 
             return kernel(*buffers)
 
         return launch
 
-    monkeypatch.setattr(kernels, "_kernel", tracked_factory)
-    table = TermTable([(0, 0, 0, 0, 1.0)], dict(q=2, a=2, b=2, c=2)).to(
-        device="cuda", dtype=torch.float32
+    monkeypatch.setattr(
+        kernels, "_kernel", lambda *args: tracked_factory(factory, *args)
     )
+    monkeypatch.setattr(
+        harmonic_kernels,
+        "kernel",
+        lambda *args: tracked_factory(harmonic_factory, *args),
+    )
+    table = TermTable(
+        [(0, 0, 0, 0, 1.0)], dict(q=2, a=2, b=2, c=2), harmonic=harmonic
+    ).to(device="cuda", dtype=torch.float32)
     for out in SLOTS:
         compiled.clear()
         prepared.clear()

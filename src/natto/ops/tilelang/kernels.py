@@ -48,13 +48,18 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
         return mapping
 
     maps = torch.stack([rows(s) for s in [out, *inputs]])
-    indices = getattr(table, f"indices_{INDEX[out]}")
-    coefficients = table.exact(f"coef_{INDEX[out]}", like)
-    starts = getattr(table, f"start_{INDEX[out]}")
     values = [
         (tensors[s] if slots[s].channel else tensors[s].unsqueeze(1)) for s in inputs
     ]
     target = result if slots[out].channel else result.unsqueeze(1)
+    groups = op.harmonic_groups(out)
+    if groups is not None:
+        _launch_harmonic(op, out, values, maps, target, groups, channels)
+
+        return result
+    indices = getattr(table, f"indices_{INDEX[out]}")
+    coefficients = table.exact(f"coef_{INDEX[out]}", like)
+    starts = getattr(table, f"start_{INDEX[out]}")
     shared = slots[out].rows is Rows.SINGLE
     kernel = _kernel(
         tuple(values[0].shape[1:]),
@@ -73,6 +78,37 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
     kernel(*values, maps, indices, coefficients, starts, target)
 
     return result
+
+
+def _launch_harmonic(op, out, values, maps, target, groups, channels):
+    """Launch harmonic tiles without preparing direct-only metadata."""
+    from natto.ops.tilelang.harmonic import kernel as harmonic_kernel
+
+    shared = op.slots[out].rows is Rows.SINGLE
+    execute = harmonic_kernel(
+        tuple(values[0].shape[1:]),
+        tuple(values[1].shape[1:]),
+        tuple(values[2].shape[1:]),
+        tuple(target.shape[1:]),
+        channels,
+        groups.pairs.shape[1],
+        groups.max_terms,
+        1 << (groups.max_groups - 1).bit_length(),
+        str(target.dtype).removeprefix("torch."),
+        shared,
+        op.slots[out].rows is not Rows.IDENTITY,
+        32 if shared else 4,
+        32,
+    )
+    execute(
+        *values,
+        maps,
+        groups.pairs,
+        groups.harmonic_index,
+        groups.exact("coef", values[0]),
+        groups.output_start,
+        target,
+    )
 
 
 @tilelang.jit(target="cuda", execution_backend="tvm_ffi")

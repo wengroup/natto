@@ -115,11 +115,12 @@ def test_backend(backend):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("S, S_w, parity", [(1, 1, False), (2, 2, True)])
 @pytest.mark.parametrize("backend", ["triton", "tilelang"])
-def test_fused_message_gpu(dtype, S, S_w, parity, backend):
+@pytest.mark.parametrize("strategy", ["fused", "fused_harmonic"])
+def test_fused_message_gpu(dtype, S, S_w, parity, backend, strategy):
     # the kernels against the PyTorch backend, with first and second derivatives
     pytest.importorskip(backend)
     torch_tp, P = message("fused", 3, 3, parity, backend="torch")
-    gpu_tp, _ = message("fused", 3, 3, parity, backend=backend)
+    gpu_tp, _ = message(strategy, 3, 3, parity, backend=backend)
     h = Harmonics(3).cuda()
     g = torch.Generator().manual_seed(0)
     E, Na, F = 137, 31, 40
@@ -139,6 +140,9 @@ def test_fused_message_gpu(dtype, S, S_w, parity, backend):
         return (out, *grads, *second)
 
     actual = outputs(gpu_tp.cuda())
+    assert bool(gpu_tp.edge.plan.tables[f"{S}_{S_w}"].harmonic) == (
+        strategy == "fused_harmonic"
+    )
     reference = outputs(torch_tp.cuda())
     if dtype == torch.float32:
         promoted = tuple(t.detach().double().requires_grad_() for t in args)

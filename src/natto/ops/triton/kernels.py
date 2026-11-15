@@ -94,16 +94,15 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
         return slot.rows.contiguous()
 
     rows = {s: row_map(slots[s]) for s in SLOTS}
+    groups = op.harmonic_groups(out)
+    if groups is not None:
+        _launch_harmonic(op, out, tensors, result, rows, groups)
+
+        return result
     packed = getattr(table, f"indices_{INDEX[out]}")
     index = dict(zip(inputs, packed.unbind(0)))
     coef = table.exact(f"coef_{INDEX[out]}", like)
     start = getattr(table, f"start_{INDEX[out]}")
-
-    def strides(s, t):
-        if slots[s].channel:
-            return t.stride(0), t.stride(1), t.stride(2)
-
-        return t.stride(0), 0, t.stride(1)
 
     # the mappings are as the caller declares them, never read back from the GPU:
     # rows that several events may write take atomics; when every event writes
@@ -117,10 +116,40 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
     _contract_kernel[grid](
         result, a, b, c, rows[out], rows[inputs[0]], rows[inputs[1]], rows[inputs[2]],
         index[inputs[0]], index[inputs[1]], index[inputs[2]], coef, start,
-        output_width, op.num_events, num_channels, *strides(out, result),
-        *strides(inputs[0], a), *strides(inputs[1], b), *strides(inputs[2], c),
+        output_width, op.num_events, num_channels, *_strides(slots[out], result),
+        *_strides(slots[inputs[0]], a), *_strides(slots[inputs[1]], b),
+        *_strides(slots[inputs[2]], c),
         OUT_CHANNEL=slots[out].channel, ATOMIC=out_rows is not Rows.IDENTITY,
         EVENTS=block, BLOCK=BLOCK_F, num_warps=1,
     )  # fmt: skip
 
     return result
+
+
+def _launch_harmonic(op, out, tensors, result, rows, groups):
+    """Launch harmonic reuse with the same row and stride semantics as direct."""
+    from natto.ops.triton.harmonic import contract_kernel
+
+    inputs = [s for s in SLOTS if s != out]
+    a, b, y = (tensors[s] for s in inputs)
+    slots = op.slots
+    block = SHARED_EVENTS if slots[out].rows is Rows.SINGLE else 1
+    channels = result.shape[1]
+    grid = (triton.cdiv(op.num_events, block), triton.cdiv(channels, BLOCK_F))
+    contract_kernel[grid](
+        result, a, b, y, rows[out], rows[inputs[0]], rows[inputs[1]], rows["y"],
+        groups.pairs[0], groups.pairs[1], groups.harmonic_index,
+        groups.exact("coef", a), groups.output_start, result.shape[2],
+        op.num_events, channels, *_strides(slots[out], result),
+        *_strides(slots[inputs[0]], a), *_strides(slots[inputs[1]], b),
+        y.stride(0), y.stride(1), ATOMIC=slots[out].rows is not Rows.IDENTITY,
+        EVENTS=block, BLOCK=BLOCK_F, GROUPS=groups.pairs.shape[1],
+        TERMS=groups.max_terms, num_warps=1
+    )  # fmt: skip
+
+
+def _strides(slot, tensor):
+    if slot.channel:
+        return tensor.stride(0), tensor.stride(1), tensor.stride(2)
+
+    return tensor.stride(0), 0, tensor.stride(1)

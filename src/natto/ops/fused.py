@@ -191,9 +191,12 @@ class TermTable(ExactBuffers):
         terms: (q, a, b, c, coefficient) of each term; terms with the same indices
             add up.
         sizes: The range of q, a, b and c.
+        harmonic: Prepare groups contracting the channel-free y slot first.
     """
 
-    def __init__(self, terms: list[tuple], sizes: dict[str, int]):
+    def __init__(
+        self, terms: list[tuple], sizes: dict[str, int], harmonic: bool = False
+    ):
         super().__init__()
         self.sizes = dict(sizes)
         merged: dict[tuple, float] = {}
@@ -219,9 +222,60 @@ class TermTable(ExactBuffers):
             packed = indices[order][:, columns].T.copy()
             self.register_buffer(f"indices_{key}", torch.from_numpy(packed), False)
             self.register_exact(f"coef_{key}", coefficients[order])
+        self.harmonic = torch.nn.ModuleDict()
+        if harmonic:
+            for key in "abq":
+                self.harmonic[key] = _HarmonicGroups(
+                    indices, coefficients, "qab".index(key), sizes[key]
+                )
 
     def __len__(self) -> int:
         return len(self.coef)
+
+
+class _HarmonicGroups(ExactBuffers):
+    """Fixed groups sharing a harmonic contraction across feature channels."""
+
+    def __init__(self, indices, coefficients, output_column, width):
+        super().__init__()
+        # Input rows are (q, a, b, c); each group fixes (q, a, b) and sums over c.
+        # output_column selects q/a/b (0/1/2). Groups are contiguous by output.
+        # For G groups and M=max_terms, both kernels consume:
+        #   pairs: (2, G), the two remaining channelled indices in g/x/w slot
+        #       order (a, b, q), omitting the output slot.
+        #   output_start: (width + 1,), half-open group offsets for each output;
+        #       the last offset is G and unused outputs have equal offsets.
+        #   harmonic_index, coef: (M, G), c indices and coefficients, term-major.
+        #       Short groups are padded with index 0 and coefficient 0. Kernels
+        #       mask zero coefficients before loading y, so padding is inactive.
+        # max_groups is the largest output group count (at least 1 for tiling).
+        groups = {}
+        for n, index in enumerate(indices):
+            groups.setdefault(tuple(index[:3]), []).append(n)
+        keys = sorted(groups, key=lambda key: key[output_column])
+        counts = np.bincount(
+            np.array([key[output_column] for key in keys], dtype=np.int64),
+            minlength=width,
+        )
+        self.max_groups = max(1, int(counts.max(initial=0)))
+        # g, x, w slot order corresponds to columns a, b, q.
+        columns = [c for c in (1, 2, 0) if c != output_column]
+        pairs = np.array([[key[c] for c in columns] for key in keys], dtype=np.int64)
+        self.max_terms = max((len(groups[key]) for key in keys), default=1)
+        harmonic_index = np.zeros((self.max_terms, len(keys)), dtype=np.int64)
+        harmonic_coef = np.zeros((self.max_terms, len(keys)), dtype=np.float64)
+        for group, key in enumerate(keys):
+            terms = groups[key]
+            harmonic_index[: len(terms), group] = indices[terms, 3]
+            harmonic_coef[: len(terms), group] = coefficients[terms]
+        arrays = dict(
+            pairs=pairs.reshape(-1, 2).T.copy(),
+            output_start=np.concatenate([[0], np.cumsum(counts)]),
+            harmonic_index=harmonic_index,
+        )
+        for name, array in arrays.items():
+            self.register_buffer(name, torch.from_numpy(array), persistent=False)
+        self.register_exact("coef", harmonic_coef)
 
 
 class Contraction:
@@ -258,6 +312,26 @@ class Contraction:
         inputs = [tensors[s] for s in SLOTS if s != out]
 
         return _Contract.apply(self, out, *inputs)
+
+    def harmonic_groups(self, out: SlotName) -> _HarmonicGroups | None:
+        """Return prepared groups when this contraction supports harmonic reuse.
+
+        Args:
+            out: The output slot, including derivative slots.
+
+        Returns:
+            Prepared groups, or None for direct evaluation. Reuse requires a
+            channel-free y input and channelled g, x and w slots.
+        """
+        key = INDEX[out]
+        if (
+            key in self.table.harmonic
+            and not self.slots["y"].channel
+            and all(self.slots[s].channel for s in ("g", "x", "w"))
+        ):
+            return self.table.harmonic[key]
+
+        return None
 
     def output_shape(self, out: SlotName, num_channels: int) -> tuple[int, ...]:
         slot, width = self.slots[out], self.table.sizes[INDEX[out]]

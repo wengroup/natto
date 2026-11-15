@@ -41,14 +41,22 @@ class FusedEdge(nn.Module):
         L3: The output weights, in the order of the output.
         parity: Route sectors by the parity of l2, as in `natto.ops.EdgeTP`.
         backend: Where the contractions run.
+        harmonic: Contract the channel-free harmonic first on GPU backends.
+            PyTorch keeps the direct reference evaluation.
     """
 
     def __init__(
-        self, expr: TPExpression, L3: list[int], parity: bool, backend: Backend
+        self,
+        expr: TPExpression,
+        L3: list[int],
+        parity: bool,
+        backend: Backend,
+        harmonic: bool = False,
     ):
         super().__init__()
         self.expression, self.L3 = expr, list(L3)
         self.parity, self.backend = parity, backend
+        self.harmonic = harmonic and backend.name != "torch"
         self.tables = nn.ModuleDict()  # by the sectors of x and of the weights
         self.one_sector_terms = sum(len(t) for t in expr.terms)
 
@@ -114,8 +122,11 @@ class FusedEdge(nn.Module):
 
         return self._contract(x, y, W, num_events, slots)
 
-    def multiplications(self) -> dict[str, int]:
-        """Each term multiplies its coefficient by x, y and the weight."""
+    def multiplications(self) -> dict[str, int] | None:
+        """Direct algebra count; harmonic reuse depends on channel tiling."""
+        if self.harmonic:
+            return None
+
         return dict(channel=3 * self.one_sector_terms, row=0, forward=0)
 
     def _contract(self, x, y, W, num_events: int, slots: dict) -> Tensor:
@@ -138,7 +149,12 @@ class FusedEdge(nn.Module):
         key = f"{sectors}_{weight_sectors}"
         if key not in self.tables:
             table = edge_table(
-                self.expression, self.L3, sectors, weight_sectors, self.parity
+                self.expression,
+                self.L3,
+                sectors,
+                weight_sectors,
+                self.parity,
+                harmonic=self.harmonic,
             )
             self.tables[key] = table.to(device=like.device, dtype=like.dtype)
 
@@ -211,13 +227,18 @@ class FusedAtom(nn.Module):
 
 
 def edge_table(
-    expr: TPExpression, L3: list[int], S: int, S_w: int, parity: bool
+    expr: TPExpression,
+    L3: list[int],
+    S: int,
+    S_w: int,
+    parity: bool,
+    harmonic: bool = False,
 ) -> TermTable:
     """The terms of the edge TP with sectors.
 
     q = (sector of W, path), a = (output sector, component), b = (input sector,
     component), c = component of y; with ``parity`` input sector s feeds output
-    sector s XOR (l2 mod 2).
+    sector s XOR (l2 mod 2). ``harmonic`` prepares channel-shared intermediates.
     """
     P, W1, W2 = len(expr.paths), width(expr.L1), width(expr.L2)
     W3 = sum(2 * l3 + 1 for l3 in L3)
@@ -232,7 +253,9 @@ def edge_table(
                 a = d * W3 + offset[l3] + t.output
                 terms.append((q, a, s * W1 + t.a, t.b, expr.coefficient(p, t)))
 
-    return TermTable(terms, dict(q=S_w * P, a=S_out * W3, b=S * W1, c=W2))
+    return TermTable(
+        terms, dict(q=S_w * P, a=S_out * W3, b=S * W1, c=W2), harmonic=harmonic
+    )
 
 
 def atom_table(expr: TPExpression, L3: list[int], Nz: int) -> TermTable:
