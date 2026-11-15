@@ -371,6 +371,20 @@ class _Contract(torch.autograd.Function):
         ctx.save_for_backward(*inputs)
         tensors = dict(zip([s for s in SLOTS if s != out], inputs))
 
+        if torch.autograd._profiler_enabled():
+            slot = op.slots[out]
+            rows = (
+                "identity"
+                if slot.rows is Rows.IDENTITY
+                else "shared"
+                if slot.rows is Rows.SINGLE
+                else "indexed"
+            )
+            channels = "channelled" if slot.channel else "channel_sum"
+            label = f"tp/{type(op.backend).__name__}/{out}/{rows}/{channels}"
+            with torch.profiler.record_function(label):
+                return op.backend.contract(op, out, tensors)
+
         return op.backend.contract(op, out, tensors)
 
     @staticmethod
