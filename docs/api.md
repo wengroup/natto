@@ -110,6 +110,61 @@ operator, `X` and `Y` of a coupling operator, and each copy of the unit vector o
 harmonic operator.
 
 
+### Explicit GPU schedules and saved tuning profiles
+
+Ordinary execution keeps the current fixed defaults and never searches for a
+schedule. Execution settings are separate from model parameters and checkpoints.
+Wrap **both forward and backward** when applying settings:
+
+```python
+from natto.ops import TritonSchedule, gpu_execution
+
+with gpu_execution(triton=TritonSchedule(block_f=64, num_warps=2)):
+    output = operator(...)
+    loss = output.square().mean()
+    loss.backward()
+
+with gpu_execution(profile="gpu-profile.json") as profile:
+    output = operator(...)
+    # Include positional and parameter derivatives inside the same context.
+print(profile.hits, profile.misses)
+```
+
+`TileLangSchedule` controls event/channel tiles, threads and shared-row tiles.
+Both schedule classes validate a bounded set of supported settings; their
+`algorithm` is `default`, `direct` or `harmonic`. `default` preserves the operator
+strategy. A manual backend schedule takes precedence over a profile. Harmonic
+execution requires a channel-free harmonic input; atom and harmonic-output
+contractions retain direct execution.
+
+Tune explicitly using `python -m natto.ops.tune --backend triton --out gpu-profile.json`
+(or `tilelang`), or wrap a representative workload in `tune_gpu("gpu-profile.json")`.
+Include first and second derivatives to cover inference and force training.
+The command calibrates a synthetic operator; calibrating an actual application
+workload gives profiles for its exact couplings and layouts. No search occurs
+when merely loading or applying a profile.
+
+The search compares a small supported candidate set, including direct and
+harmonic execution where eligible. Each encountered contraction, including those
+used by derivatives, is checked on at most 137 sampled events against PyTorch
+float64 using the same float32 values. Indexed/shared row semantics are retained.
+The existing 5e-6 relative L2/peak bounds and zero-reference 1e-6 absolute bound
+are unchanged. Sampling bounds calibration cost; it does not replace whole-model
+acceptance on the actual application workload. GPU candidates use float32 only.
+Fresh zeroed outputs prevent atomic accumulation from leaking between trials.
+Compilation/validation and warmup are excluded from synchronized repeated timing.
+Every candidate, including failures, is recorded in `<profile>.trials.jsonl`.
+Profiles are saved atomically; interrupted runs retain only verified entries.
+Existing tuning outputs are not silently overwritten.
+
+Compatibility keys include GPU class/capability, compiler and Torch/CUDA versions,
+source revision, dtype, coupling fingerprint, output slot, input layouts and
+reduction modes. Event and row counts use ranges (1--1024, 1025--32768, larger),
+not exact counts. Missing or incompatible entries use ordinary defaults, without
+retuning or graph-size-specific compilation. Hit/miss counters make fallback
+visible. Profiles may choose different schedules for different derivative slots.
+Re-tune explicitly for new hardware/software; a measured winner is not universal.
+
 ### Harmonic-first fused contractions
 
 The fused edge/message plan uses **direct contraction by default on both GPU

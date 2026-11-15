@@ -19,6 +19,7 @@ def kernel(
     atomic,
     block_e,
     block_f,
+    threads,
 ):
     """Form a harmonic tile before evaluating its channel-dependent products."""
     events = T.dynamic("events")
@@ -44,7 +45,10 @@ def kernel(
         Out: T.Tensor(o_shape, dtype),
     ):
         with T.Kernel(
-            T.ceildiv(events, block_e), T.ceildiv(channels, block_f), width, threads=128
+            T.ceildiv(events, block_e),
+            T.ceildiv(channels, block_f),
+            width,
+            threads=threads,
         ) as (be, bf, o):
             h = T.alloc_fragment((block_e, max_groups), dtype)
             shared_h = T.alloc_shared((block_e, max_groups), dtype)

@@ -27,6 +27,7 @@ from natto.ops.fused import (
     TermTable,
     broadcast_rows,
 )
+from natto.ops.gpu import _prepare_harmonic
 
 
 class FusedEdge(nn.Module):
@@ -134,7 +135,7 @@ class FusedEdge(nn.Module):
         declares, to (Ng, S', F, W3)."""
         sectors, weight_sectors = x.shape[1], W.shape[1]
         table = self._table(sectors, weight_sectors, x)
-        op = Contraction(table, num_events, slots, self.backend)
+        op = Contraction(table, num_events, slots, self.backend, harmonic=self.harmonic)
         x_slot = x.transpose(1, 2).flatten(2)  # (Nx, F, S W1)
         w_slot = W.flatten(1, 2).transpose(1, 2)  # (Nw, F, S_w P)
         h = op("g", x=x_slot, w=w_slot, y=y)  # (Ng, F, S' W3)
@@ -146,7 +147,10 @@ class FusedEdge(nn.Module):
     def _table(self, sectors: int, weight_sectors: int, like: Tensor) -> TermTable:
         if weight_sectors not in (1, sectors):
             raise ValueError(f"W has {weight_sectors} sectors; x has {sectors}")
+        prepare = self.harmonic or _prepare_harmonic()
         key = f"{sectors}_{weight_sectors}"
+        if prepare and not self.harmonic:
+            key += "_harmonic"
         if key not in self.tables:
             table = edge_table(
                 self.expression,
@@ -154,7 +158,7 @@ class FusedEdge(nn.Module):
                 sectors,
                 weight_sectors,
                 self.parity,
-                harmonic=self.harmonic,
+                harmonic=prepare,
             )
             self.tables[key] = table.to(device=like.device, dtype=like.dtype)
 

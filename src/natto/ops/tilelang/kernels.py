@@ -12,15 +12,20 @@ import tilelang.language as T
 import torch
 
 from natto.ops.fused import INDEX, SLOTS, Contraction, Rows, SlotName
+from natto.ops.gpu import _selected_schedule, _use_harmonic
 
 
-def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
+def contract(
+    op: Contraction, out: SlotName, tensors: dict, *, schedule=None
+) -> torch.Tensor:
     """Evaluate a contraction with bounded event/channel fragments on CUDA.
 
     Args:
         op: Contraction metadata and exact coefficient table.
         out: Output slot, including derivative slots.
         tensors: Values of the other three slots.
+        schedule: Optional validated TileLangSchedule; otherwise use the explicit
+            execution context or ordinary defaults.
 
     Returns:
         Tensor with the output slot's shape and input precision.
@@ -34,9 +39,11 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
     if like.dtype not in (torch.float32, torch.float64):
         raise ValueError("TileLang contractions support float32 and float64")
     channels = max(t.shape[1] for s, t in tensors.items() if slots[s].channel)
-    result = like.new_zeros(op.output_shape(out, channels))
-    if not op.num_events or not len(table) or not result.numel():
-        return result
+    shape = op.output_shape(out, channels)
+    if not op.num_events or not len(table) or 0 in shape:
+        return like.new_zeros(shape)
+    schedule = schedule or _selected_schedule("tilelang", op, out, tensors)
+    result = like.new_zeros(shape)
 
     def rows(s):
         mapping = slots[s].rows
@@ -52,9 +59,9 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
         (tensors[s] if slots[s].channel else tensors[s].unsqueeze(1)) for s in inputs
     ]
     target = result if slots[out].channel else result.unsqueeze(1)
-    groups = op.harmonic_groups(out)
+    groups = op.harmonic_groups(out) if _use_harmonic(schedule, op) else None
     if groups is not None:
-        _launch_harmonic(op, out, values, maps, target, groups, channels)
+        _launch_harmonic(op, out, values, maps, target, groups, channels, schedule)
 
         return result
     indices = getattr(table, f"indices_{INDEX[out]}")
@@ -72,15 +79,16 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
         shared,
         slots[out].rows is not Rows.IDENTITY,
         slots[out].channel,
-        32 if shared else 4,
-        32,
+        schedule.shared_events if shared else schedule.block_e,
+        schedule.block_f,
+        schedule.threads,
     )
     kernel(*values, maps, indices, coefficients, starts, target)
 
     return result
 
 
-def _launch_harmonic(op, out, values, maps, target, groups, channels):
+def _launch_harmonic(op, out, values, maps, target, groups, channels, schedule):
     """Launch harmonic tiles without preparing direct-only metadata."""
     from natto.ops.tilelang.harmonic import kernel as harmonic_kernel
 
@@ -97,8 +105,9 @@ def _launch_harmonic(op, out, values, maps, target, groups, channels):
         str(target.dtype).removeprefix("torch."),
         shared,
         op.slots[out].rows is not Rows.IDENTITY,
-        32 if shared else 4,
-        32,
+        schedule.shared_events if shared else schedule.block_e,
+        schedule.block_f,
+        schedule.threads,
     )
     execute(
         *values,
@@ -125,6 +134,7 @@ def _kernel(
     out_channel,
     block_e,
     block_f,
+    threads,
 ):
     """Specialize only model dimensions and schedule, never graph sizes/strides."""
     events = T.dynamic("events")
@@ -149,7 +159,10 @@ def _kernel(
         Out: T.Tensor(o_shape, dtype),
     ):
         with T.Kernel(
-            T.ceildiv(events, block_e), T.ceildiv(channels, block_f), width, threads=128
+            T.ceildiv(events, block_e),
+            T.ceildiv(channels, block_f),
+            width,
+            threads=threads,
         ) as (be, bf, o):
             acc = T.alloc_fragment((block_e, block_f), dtype)
             by_channel = T.alloc_fragment((block_f,), dtype)

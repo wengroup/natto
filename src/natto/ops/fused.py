@@ -22,8 +22,10 @@ CUDA kernels; an operator chooses its backend once, when
 it is built (`select_backend`).
 """
 
+import copy
 import dataclasses
 import enum
+import hashlib
 import typing
 
 import numpy as np
@@ -31,6 +33,7 @@ import torch
 from torch import Tensor
 
 from natto.ops.buffers import ExactBuffers
+from natto.ops.gpu import _ACTIVE
 
 SlotName = typing.Literal["g", "x", "w", "y"]
 #: The four tensors and the component index each one reads
@@ -205,6 +208,11 @@ class TermTable(ExactBuffers):
         merged = {i: k for i, k in merged.items() if k != 0.0}
         indices = np.array(list(merged), dtype=np.int64).reshape(-1, 4)
         coefficients = np.array(list(merged.values()), dtype=float)
+        self.fingerprint = hashlib.sha256(
+            indices.tobytes()
+            + coefficients.tobytes()
+            + repr(sorted(sizes.items())).encode()
+        ).hexdigest()
         self.register_exact("coef", coefficients)
         for column, key in enumerate("qabc"):
             values = indices[:, column]
@@ -286,6 +294,8 @@ class Contraction:
         num_events: Number of events.
         slots: How the events read each of the four tensors.
         backend: Where it runs.
+        harmonic: Default harmonic strategy, independent of prepared groups.
+            None follows whether the table has harmonic groups.
     """
 
     def __init__(
@@ -294,7 +304,10 @@ class Contraction:
         num_events: int,
         slots: dict[SlotName, Slot],
         backend: Backend,
+        harmonic: bool | None = None,
     ):
+        self.default_harmonic = bool(table.harmonic) if harmonic is None else harmonic
+        self._execution = None
         self.table, self.num_events = table, num_events
         self.slots, self.backend = slots, backend
 
@@ -311,7 +324,15 @@ class Contraction:
         """
         inputs = [tensors[s] for s in SLOTS if s != out]
 
-        return _Contract.apply(self, out, *inputs)
+        # Autograd may execute derivatives on a worker thread without the
+        # caller's ContextVar. Carry the explicit policy with this graph.
+        op = self
+        policy = _ACTIVE.get()
+        if policy is not None and policy is not self._execution:
+            op = copy.copy(self)
+            op._execution = policy
+
+        return _Contract.apply(op, out, *inputs)
 
     def harmonic_groups(self, out: SlotName) -> _HarmonicGroups | None:
         """Return prepared groups when this contraction supports harmonic reuse.

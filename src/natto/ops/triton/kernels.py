@@ -15,10 +15,7 @@ import triton
 import triton.language as tl
 
 from natto.ops.fused import INDEX, SLOTS, Contraction, Rows, Slot, SlotName
-
-BLOCK_F = 32
-#: Events summed by one program when every event writes the same row
-SHARED_EVENTS = 64
+from natto.ops.gpu import _selected_schedule, _use_harmonic
 
 
 @triton.jit
@@ -74,16 +71,31 @@ def _contract_kernel(
                     tl.store(target, tl.sum(acc))
 
 
-def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
-    """dPhi/d(out) on the GPU; the arguments of `natto.ops.fused._contract_torch`."""
+def contract(
+    op: Contraction, out: SlotName, tensors: dict, *, schedule=None
+) -> torch.Tensor:
+    """Evaluate dPhi/d(out) with the selected GPU schedule.
+
+    Args:
+        op: Contraction metadata and coefficient table.
+        out: Output slot, including derivative slots.
+        tensors: Values of the other three slots.
+        schedule: Optional validated TritonSchedule; otherwise use the explicit
+            execution context or ordinary defaults.
+
+    Returns:
+        Tensor with the output slot shape and input precision.
+    """
     table, slots = op.table, op.slots
     inputs = [s for s in SLOTS if s != out]
     like = tensors[inputs[0]]
     num_channels = max(t.shape[1] for s, t in tensors.items() if slots[s].channel)
     output_width = table.sizes[INDEX[out]]
-    result = like.new_zeros(op.output_shape(out, num_channels))
-    if not op.num_events or not len(table):
-        return result
+    shape = op.output_shape(out, num_channels)
+    if not op.num_events or not len(table) or 0 in shape:
+        return like.new_zeros(shape)
+    schedule = schedule or _selected_schedule("triton", op, out, tensors)
+    result = like.new_zeros(shape)
 
     def row_map(slot: Slot) -> torch.Tensor:
         if slot.rows is Rows.IDENTITY:
@@ -94,9 +106,9 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
         return slot.rows.contiguous()
 
     rows = {s: row_map(slots[s]) for s in SLOTS}
-    groups = op.harmonic_groups(out)
+    groups = op.harmonic_groups(out) if _use_harmonic(schedule, op) else None
     if groups is not None:
-        _launch_harmonic(op, out, tensors, result, rows, groups)
+        _launch_harmonic(op, out, tensors, result, rows, groups, schedule)
 
         return result
     packed = getattr(table, f"indices_{INDEX[out]}")
@@ -108,8 +120,10 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
     # rows that several events may write take atomics; when every event writes
     # one row, a program first sums a block of events
     out_rows = slots[out].rows
-    block = SHARED_EVENTS if out_rows is Rows.SINGLE else 1
-    channel_blocks = triton.cdiv(num_channels, BLOCK_F) if slots[out].channel else 1
+    block = schedule.shared_events if out_rows is Rows.SINGLE else 1
+    channel_blocks = (
+        triton.cdiv(num_channels, schedule.block_f) if slots[out].channel else 1
+    )
     grid = (triton.cdiv(op.num_events, block), channel_blocks)
     a, b, c = (tensors[s] for s in inputs)
     # One warp covers the 32-channel tile without idle warps.
@@ -120,22 +134,22 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
         *_strides(slots[inputs[0]], a), *_strides(slots[inputs[1]], b),
         *_strides(slots[inputs[2]], c),
         OUT_CHANNEL=slots[out].channel, ATOMIC=out_rows is not Rows.IDENTITY,
-        EVENTS=block, BLOCK=BLOCK_F, num_warps=1,
+        EVENTS=block, BLOCK=schedule.block_f, num_warps=schedule.num_warps,
     )  # fmt: skip
 
     return result
 
 
-def _launch_harmonic(op, out, tensors, result, rows, groups):
+def _launch_harmonic(op, out, tensors, result, rows, groups, schedule):
     """Launch harmonic reuse with the same row and stride semantics as direct."""
     from natto.ops.triton.harmonic import contract_kernel
 
     inputs = [s for s in SLOTS if s != out]
     a, b, y = (tensors[s] for s in inputs)
     slots = op.slots
-    block = SHARED_EVENTS if slots[out].rows is Rows.SINGLE else 1
+    block = schedule.shared_events if slots[out].rows is Rows.SINGLE else 1
     channels = result.shape[1]
-    grid = (triton.cdiv(op.num_events, block), triton.cdiv(channels, BLOCK_F))
+    grid = (triton.cdiv(op.num_events, block), triton.cdiv(channels, schedule.block_f))
     contract_kernel[grid](
         result, a, b, y, rows[out], rows[inputs[0]], rows[inputs[1]], rows["y"],
         groups.pairs[0], groups.pairs[1], groups.harmonic_index,
@@ -143,8 +157,8 @@ def _launch_harmonic(op, out, tensors, result, rows, groups):
         op.num_events, channels, *_strides(slots[out], result),
         *_strides(slots[inputs[0]], a), *_strides(slots[inputs[1]], b),
         y.stride(0), y.stride(1), ATOMIC=slots[out].rows is not Rows.IDENTITY,
-        EVENTS=block, BLOCK=BLOCK_F, GROUPS=groups.pairs.shape[1],
-        TERMS=groups.max_terms, num_warps=1
+        EVENTS=block, BLOCK=schedule.block_f, GROUPS=groups.pairs.shape[1],
+        TERMS=groups.max_terms, num_warps=schedule.num_warps
     )  # fmt: skip
 
 
