@@ -83,9 +83,9 @@ Z2 grading where sector 1 is odd), F channels, and the compact layout.
 | `edge_frame(n)` | a smooth rotation `Q` with `Q n = x` for each unit vector `n`, on two charts |
 | `EdgeTP(paths, L1, L2, L3, strategy="dense", parity=False, backend="torch", chunk=2**24)` | module: `forward(x, y, W)`, x `(..., S, F, W1)`, y `(..., W2)` without channels, path weights `W (..., S or 1, P, F)`; with `parity`, path p routes sector e to e XOR (l2 mod 2) |
 | `AtomTP(paths, L1, L2, L3, strategy="dense", Nz=1, backend="torch", chunk=2**24)` | module: `forward(x, y, W, index=None)`, x and y `(..., Nz, F, W)`, `W (P, F)` or `(2, 2, P, F)`, or a table of them that `index` selects per row |
-| `EDGE_STRATEGIES`, `ATOM_STRATEGIES` | the evaluation strategies by name: `dense`, `shared`, `harmonic_first`, `edge_frame`, `fused`, `fused_harmonic`; `dense`, `shared`, `folded`, `self`, `self_folded`, `fused` |
+| `EDGE_STRATEGIES`, `ATOM_STRATEGIES` | the evaluation strategies by name: `dense`, `shared`, `harmonic_first`, `so2_reference`, `fused`, `fused_harmonic`, `so2`; `dense`, `shared`, `folded`, `self`, `self_folded`, `fused` |
 | `GENERAL_STRATEGY` | for each atom strategy, the one to use when y is not x |
-| `MessageTP(paths, L1, L2, L3, strategy="dense", parity=False, backend="torch", chunk=2**24)` | module: `forward(x, y, W, sender, receiver, num_receivers)`, the edge TP of the sender features `x[sender]` summed onto receivers; `strategy` is an edge strategy: both fused strategies form neither the gathered features nor the messages, the others gather, apply `EdgeTP` and scatter |
+| `MessageTP(paths, L1, L2, L3, strategy="dense", parity=False, backend="torch", chunk=2**24)` | module: `forward(x, y, W, sender, receiver, num_receivers)`, the edge TP of the sender features `x[sender]` summed onto receivers; `strategy` is an edge strategy: `fused` and `fused_harmonic` form neither gathered features nor messages; `so2` gathers/scatters within its rotations and retains per-edge intermediate features; the others gather, apply `EdgeTP` and scatter |
 | `natto.ops.fused.Contraction(table, num_events, slots, backend)` | the four-way contraction behind the `fused` strategies; `slots` declares per slot a `Slot(rows, num_rows, channel)`, with rows `Rows.IDENTITY`, `Rows.SINGLE` or an index tensor, and `backend` a `TorchBackend`, `TritonBackend` or `TileLangBackend`: every derivative of it is again one, so derivatives of any order use one operation, on PyTorch or one GPU kernel |
 | `MESSAGE_STRATEGIES` | the edge strategies |
 | backend, chunk | where `fused` runs, chosen when the operator is built (`natto.ops.fused.select_backend`): `torch` (default), `triton` or `tilelang`. GPU backends raise at construction without their optional compiler package and at call time on non-CUDA inputs. TileLang accepts float32 and float64; the recorded GPU acceptance below covers float32. `chunk` is the target number of (row, channel, term) products per PyTorch step, with one row as the minimum unit (so exceeded when channels × terms > chunk, and not a peak-memory bound); other strategies ignore both |
@@ -222,3 +222,54 @@ model comparisons are under `/home/mjwen/playground/carnet_dev/261115-schedule-f
 Performance remains device- and workload-dependent. Use
 `dev/ops/bench_tp.py --backend tilelang` with the fused strategy for operator
 comparisons; CarNet provides model-only energy/force and training benchmarks.
+
+
+### Cartesian aligned-edge contractions
+
+The edge strategy `so2` selects the optimized aligned-edge implementation;
+`so2_reference` selects the original PyTorch formulation. These replace the
+strategy names `fused_frame` and `edge_frame`, respectively. The geometric
+function `edge_frame(n)` retains its name. Atom strategies are independent:
+
+```python
+edge_strategy="so2"
+atom_strategy="fused"
+backend="triton"  # or "tilelang"
+```
+
+
+`strategy="so2"` uses the exact aligned maps from `align_x` with either
+GPU backend, or the PyTorch contraction reference. Its second input must be the
+Legendre-normalized compact harmonics of a unit edge direction. Stored features
+remain Cartesian; there is no spherical-coordinate conversion.
+
+The plan rotates inputs into a two-chart frame with `Q n = x`, combines weighted
+aligned maps, and rotates the accumulated output back with `D(Q.T)`. Message
+passing reads sender rows in the input rotation and scatters to receivers in the
+output kernel. Only rotated input features are materialized per edge: the aligned
+weighted product and output rotation share a kernel. Scalar input features use
+the direct contraction because rotating them back simply reconstructs the
+harmonics already supplied by the caller.
+
+Dedicated float32 GPU kernels implement the input rotation and the combined
+output operation. The contraction autograd supplies first and higher derivatives;
+frame and representation-matrix construction use differentiable PyTorch
+operations, with `D_1(Q) = Q` used directly. For derivatives of the output
+operation, each kernel factors its contraction through the same aligned component
+space. This retains the geometric chain rule and independent path weights.
+
+Use `edge_strategy="so2"` and `atom_strategy="fused"` in CarNet. This is
+an opt-in alternative, not the performance default. Both backends passed operator
+first/second-derivative and whole-model energy/force/stress/force-loss-gradient
+checks. The L=2 pilot remains slower than direct execution, including frame
+construction and geometric derivatives. Compare complete model timing and peak
+memory for the intended workload; fewer aligned coupling terms alone do not
+establish a speedup.
+
+The experimental frame kernels currently use fixed schedules. Manual GPU
+settings, saved profiles and calibration do **not** support their rotation or
+combined output stages: these stages raise `NotImplementedError` when reached
+under a relevant execution policy, including one captured for backward. Use
+`so2` without that policy, or choose `fused` for calibrated execution.
+Scalar-only frame paths delegate to ordinary fused contractions and retain their
+normal execution-policy support.

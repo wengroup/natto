@@ -75,8 +75,13 @@ class CompactRotation(ExactBuffers):
         """
         L = self.L if L is None else L
         D = [Q.new_ones(Q.shape[:-2] + (1, 1))]
-        P = Q.new_ones(Q.shape[:-2] + (1, 1))  # (..., polynomials, monomials)
-        for ell in range(1, L + 1):
+        if L == 0:
+            return D
+        # Retained rank-one components and monomials both have order x, y, z.
+        # D_1(Q) is Q itself; only its x/y rows seed higher-degree polynomials.
+        D.append(Q)
+        P = Q[..., :2, :]
+        for ell in range(2, L + 1):
             parent = P[..., getattr(self, f"parent_{ell}"), :]  # (..., 2l + 1, M')
             factor = Q[..., getattr(self, f"axis_{ell}"), :]  # (..., 2l + 1, 3)
             parent = torch.cat([parent, torch.zeros_like(parent[..., :1])], dim=-1)
@@ -92,16 +97,15 @@ class CompactRotation(ExactBuffers):
         linear factors, then the matrix product with the lift rows."""
         L = self.L if L is None else L
         count = 0
-        for ell in range(1, L + 1):
+        for ell in range(2, L + 1):
             monomials = getattr(self, f"shift_{ell}").shape[1]
             count += 3 * (2 * ell + 1) * monomials + (2 * ell + 1) ** 2 * monomials
 
         return count
 
 
-#: Multiplications of `edge_frame` per direction: K @ K, the division by the
-#: denominator and the flip of the second chart, which ``torch.where`` evaluates too
-EDGE_FRAME_MULTIPLICATIONS = 27 + 9 + 9
+#: Products in the explicit two-chart frame formula, excluding its reciprocal.
+EDGE_FRAME_MULTIPLICATIONS = 10
 
 
 def edge_frame(n: Tensor) -> Tensor:
@@ -118,23 +122,12 @@ def edge_frame(n: Tensor) -> Tensor:
     Returns:
         Rotations, shape (..., 3, 3).
     """
-    c = n[..., 0]
-    pos = c >= 0
-    # v = n x x for the first chart, n x (-x) = -v for the second
-    v = torch.stack([torch.zeros_like(c), n[..., 2], -n[..., 1]], dim=-1)
-    v = torch.where(pos[..., None], v, -v)
-    zero = torch.zeros_like(c)
-    K = torch.stack(
-        [
-            torch.stack([zero, -v[..., 2], v[..., 1]], dim=-1),
-            torch.stack([v[..., 2], zero, -v[..., 0]], dim=-1),
-            torch.stack([-v[..., 1], v[..., 0], zero], dim=-1),
-        ],
-        dim=-2,
-    )  # [v]_x
-    denom = torch.where(pos, 1 + c, 1 - c)  # >= 1 on each chart
-    eye = torch.eye(3, dtype=n.dtype, device=n.device)
-    Q = eye + K + (K @ K) / denom[..., None, None]
-    flip = torch.tensor([-1.0, -1.0, 1.0], dtype=n.dtype, device=n.device)
+    x, y, z = n.unbind(-1)
+    sign = torch.where(x >= 0, torch.ones_like(x), -1.0)
+    inverse = (1 + sign * x).reciprocal()
+    yy, yz, zz = y * y * inverse, y * z * inverse, z * z * inverse
+    # Closed form of the two-chart Rodrigues construction. The first row is n
+    # because n is unit length; no skew-matrix product or chart-wide copy is needed.
+    entries = (x, y, z, -y, sign * (1 - yy), -sign * yz, -sign * z, -yz, 1 - zz)
 
-    return torch.where(pos[..., None, None], Q, flip[:, None] * Q)
+    return torch.stack(entries, dim=-1).unflatten(-1, (3, 3))

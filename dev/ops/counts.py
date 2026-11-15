@@ -9,6 +9,9 @@ sector. Two columns:
   (``multiplications``): every matrix product at its full size, zeros included,
   path weights, both input contractions, and rotations only when there is a frame.
 
+``unavailable`` means that no count is provided for that strategy/column. It
+does not imply a particular contraction order or execution mechanism.
+
 ``+n/edge`` is shared by all channels of an edge; ``+n/fwd`` is per channel once per
 forward pass (``folded`` forming its coefficients from the weights). Additions are
 not counted. Usage::
@@ -31,7 +34,7 @@ def edge_counts(L: int, polar: bool) -> dict[str, tuple[str, str]]:
     tps = {s: EdgeTP(p, L, L, L3, s) for s in EDGE_STRATEGIES}
     expr = tps["dense"].expression
     c = _counts(expr)
-    frame = tps["edge_frame"].plan.sums
+    frame = tps["so2_reference"].plan.sums
     M = frame.coefficients.exact("M", torch.zeros((), dtype=torch.float64))
     if frame.framed:
         rotate = sum((2 * ell + 1) ** 2 for ell in range(frame.L1 + 1))
@@ -45,11 +48,11 @@ def edge_counts(L: int, polar: bool) -> dict[str, tuple[str, str]]:
         "dense": "-",
         "shared": str(c["products"] + c["terms"] + c["weights"]),
         "harmonic_first": _fmt(c["y_first_channel"] + c["weights"], c["terms"]),
-        "edge_frame": _fmt(rotate + int((M != 0).sum()) + len(M), per_edge),
+        "so2_reference": _fmt(rotate + int((M != 0).sum()) + len(M), per_edge),
         "fused": str(3 * c["terms"]),
     }
 
-    return {s: (formula[s], _executed(tp)) for s, tp in tps.items()}
+    return {s: (formula.get(s, "unavailable"), _executed(tp)) for s, tp in tps.items()}
 
 
 def atom_counts(L: int, polar: bool) -> dict[str, tuple[str, str]]:
@@ -67,13 +70,13 @@ def atom_counts(L: int, polar: bool) -> dict[str, tuple[str, str]]:
         "fused": str(3 * c["terms"]),
     }
 
-    return {s: (formula[s], _executed(tp)) for s, tp in tps.items()}
+    return {s: (formula.get(s, "unavailable"), _executed(tp)) for s, tp in tps.items()}
 
 
 def _executed(tp) -> str:
     m = tp.plan.multiplications()
     if m is None:
-        return "einsum-planned"
+        return "unavailable"
 
     return _fmt(m["channel"], m["row"], m["forward"])
 
@@ -110,7 +113,8 @@ def _rotation(L: int) -> int:
     """D_l(Q), l = 1, ..., L, by the recurrence of CompactRotation with only the
     nonzero terms of each linear factor, then the contraction with the lift."""
     count = 0
-    for ell in range(1, L + 1):
+    # Rank one uses D_1(Q) = Q directly, without recurrence arithmetic.
+    for ell in range(2, L + 1):
         monomials = [
             (a, b, ell - a - b) for a in range(ell + 1) for b in range(ell + 1 - a)
         ]

@@ -12,7 +12,7 @@ derivatives:
   scaled by the path weights.
 - ``harmonic_first`` (edge TP): y has no channel, so sum_b c y[b] is formed once
   per edge for each (path, output component, a), then applied to x[a] per channel.
-- ``edge_frame`` (edge TP): each edge is rotated so its direction is x, where every
+- ``so2_reference`` (edge TP): each edge is rotated so its direction is x, where every
   path is a fixed sparse matrix (`natto.expression.align_x`); the output is rotated
   back. It needs y to be the harmonics of the edge direction.
 - ``self`` (atom TP, for x = y only): ``shared`` on the symmetrized terms
@@ -46,6 +46,7 @@ from torch import Tensor, nn
 from natto.expression import TPExpression, align_x, share, symmetrize
 from natto.ops.buffers import ExactBuffers, coupling, rank_slice, width
 from natto.ops.frame import EDGE_FRAME_MULTIPLICATIONS, CompactRotation, edge_frame
+from natto.ops.frame_fused import FusedFrame
 from natto.ops.fused import Backend
 from natto.ops.fused_plans import FusedAtom, FusedEdge
 
@@ -700,8 +701,9 @@ EDGE_STRATEGIES: dict[str, EdgePlanFactory] = {
     "dense": _dense_edge,
     "shared": _edge(_ProductPlan),
     "harmonic_first": _edge(_HarmonicFirstPlan),
-    "edge_frame": _edge(_EdgeFramePlan),
+    "so2_reference": _edge(_EdgeFramePlan),
     "fused": FusedEdge,
+    "so2": FusedFrame,
     "fused_harmonic": partial(FusedEdge, harmonic=True),
 }
 

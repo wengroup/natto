@@ -39,11 +39,13 @@ class EdgeTP(nn.Module):
         L2: Maximum weight of y, likewise.
         L3: The output weights, in the order of the output; a weight without paths
             gives zeros.
-        strategy: One of ``EDGE_STRATEGIES``. ``edge_frame`` needs y to be the
+        strategy: One of ``EDGE_STRATEGIES``. ``so2_reference`` and ``so2`` need y to be the
             harmonics of a unit vector, as made by `natto.ops.Harmonics`.
             ``fused`` uses direct contraction; ``fused_harmonic`` opts into
             channel-shared harmonic contraction on either GPU backend. On
-            PyTorch both use the direct reference.
+            PyTorch both use the direct reference. ``so2`` rotates into
+            an x-aligned Cartesian frame, applies the exact aligned maps, and
+            rotates back using the selected backend; it keeps per-edge intermediates.
         parity: Route sectors by the parity of l2, as above.
         backend: Where the fused strategies run: ``torch``, ``triton`` or ``tilelang``.
             GPU backends require their optional compiler at construction and
@@ -54,7 +56,7 @@ class EdgeTP(nn.Module):
 
     Example::
 
-        tp = EdgeTP([(1, 1, 0), (1, 1, 2)], 1, 1, [0, 2], strategy="edge_frame")
+        tp = EdgeTP([(1, 1, 0), (1, 1, 2)], 1, 1, [0, 2], strategy="so2_reference")
         z = tp(x, Harmonics(1)(n), W)  # x (E, 1, F, 4), W (E, 1, 2, F)
     """
 

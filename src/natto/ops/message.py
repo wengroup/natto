@@ -6,7 +6,8 @@ For an edge e from sender j(e) to receiver i(e),
 
 with the TP of `natto.ops.EdgeTP`. ``MessageTP`` evaluates it with any edge
 strategy: most gather the sender features, apply ``EdgeTP`` and scatter the
-messages; ``fused`` and ``fused_harmonic`` use one contraction over the edges (`natto.ops.fused`) that
+messages; ``so2`` performs rotations and aligned contraction with per-edge
+intermediates, gathering in its input rotation and scattering in its output rotation; ``fused`` and ``fused_harmonic`` use one contraction over the edges (`natto.ops.fused`) that
 reads the sender features from the atom array and adds each edge's result to its
 receiver, without a graph-wide array of gathered features or messages. Its
 derivatives, in the features, the edge inputs and the weights, to any order, are
@@ -16,6 +17,7 @@ and edge-input gradients stay per edge.
 
 from torch import Tensor, nn
 
+from natto.ops.frame_fused import FusedFrame
 from natto.ops.fused_plans import FusedEdge
 from natto.ops.product import EdgeTP, Path
 from natto.ops.strategies import EDGE_STRATEGIES
@@ -37,7 +39,8 @@ class MessageTP(nn.Module):
         L3: The output weights, in the order of the output.
         strategy: One of ``MESSAGE_STRATEGIES``. The fused strategies do not form the
             gathered features or the messages; the others gather the sender
-            features of every edge and apply ``EdgeTP``.
+            features of every edge and apply ``EdgeTP``. ``so2`` instead
+            gathers/scatters within its rotations but retains edge-frame intermediates.
         parity: Route sectors by the parity of l2, as in ``EdgeTP``.
         backend: For the fused strategies, see ``EdgeTP``.
         chunk: For the fused strategies, see ``EdgeTP``.
@@ -89,7 +92,7 @@ class MessageTP(nn.Module):
             ``parity``.
         """
         plan = self.edge.plan
-        if isinstance(plan, FusedEdge):
+        if isinstance(plan, (FusedEdge, FusedFrame)):
             return plan.message(x, y, W, sender, receiver, num_receivers)
         m = self.edge(x[sender], y, W)
         out = m.new_zeros((num_receivers, *m.shape[1:]))

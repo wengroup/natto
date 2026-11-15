@@ -196,6 +196,8 @@ def gpu_execution(*, profile=None, triton=None, tilelang=None):
 
     Raises:
         TypeError: If a manual schedule has the wrong backend type.
+        NotImplementedError: When a specialized fixed-schedule frame kernel is
+            reached under a relevant manual setting or profile.
     """
     for value, cls in ((triton, TritonSchedule), (tilelang, TileLangSchedule)):
         if value is not None and not isinstance(value, cls):
@@ -215,6 +217,21 @@ def _selected_schedule(backend, op, out, tensors):
         return DEFAULTS[backend]
 
     return policy._select(backend, op, out, tensors)
+
+
+def _require_default_execution(backend, op):
+    # Match ordinary dispatch, including a policy captured for later backward.
+    policy = _ACTIVE.get() or op._execution
+    if policy is None:
+        return
+    if isinstance(policy, _Execution):
+        if policy.profile is None and policy.manual[backend] is None:
+            return
+    raise NotImplementedError(
+        "so2 rotation and output kernels use fixed schedules; manual "
+        "GPU settings, profiles and calibration are unsupported for these stages. "
+        "Run so2 without an execution policy or select the fused strategy."
+    )
 
 
 def _prepare_harmonic():

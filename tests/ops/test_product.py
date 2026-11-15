@@ -120,7 +120,7 @@ def test_edge_frame_poles():
     )
     p = paths(2, 2, [0, 1, 2])
     ref = EdgeTP(p, 2, 2, [0, 1, 2], "dense", parity=True)
-    new = EdgeTP(p, 2, 2, [0, 1, 2], "edge_frame", parity=True)
+    new = EdgeTP(p, 2, 2, [0, 1, 2], "so2_reference", parity=True)
     h = Harmonics(2)
     x = random_features((len(v), 2, F), 2, seed=0)
     W = torch.randn(len(v), 2, len(p), F, generator=torch.Generator().manual_seed(2))

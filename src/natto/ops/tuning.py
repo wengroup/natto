@@ -44,6 +44,8 @@ def tune_gpu(path, *, warmup=3, repeats=10):
         FileExistsError: If either output already exists.
         ValueError: For invalid measurement settings or non-float32 GPU inputs.
         RuntimeError: If no candidate passes the numerical checks.
+        NotImplementedError: When the workload reaches a fixed-schedule frame
+            kernel. Its rotation and output stages do not support calibration.
     """
     path = Path(path)
     trials = Path(str(path) + ".trials.jsonl")

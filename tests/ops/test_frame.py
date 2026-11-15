@@ -24,6 +24,8 @@ def test_edge_frame():
     n = torch.nn.functional.normalize(torch.randn(6, 3), dim=-1)
     n = torch.cat([n, torch.tensor([[1.0, 0, 0], [-1, 0, 0], [0, 0.6, 0.8]])])
     Q = edge_frame(n)
+    # Float32 inputs remain float32 even under the suite's float64 default.
+    assert edge_frame(n.float()).dtype == torch.float32
     eye = torch.eye(3).expand_as(Q)
     torch.testing.assert_close(Q @ Q.mT, eye)
     torch.testing.assert_close(torch.det(Q), torch.ones(len(n)))
