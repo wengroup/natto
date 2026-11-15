@@ -201,7 +201,8 @@ class TermTable(ExactBuffers):
             merged[tuple(index)] = merged.get(tuple(index), 0.0) + k
         merged = {i: k for i, k in merged.items() if k != 0.0}
         indices = np.array(list(merged), dtype=np.int64).reshape(-1, 4)
-        self.register_exact("coef", np.array(list(merged.values()), dtype=float))
+        coefficients = np.array(list(merged.values()), dtype=float)
+        self.register_exact("coef", coefficients)
         for column, key in enumerate("qabc"):
             values = indices[:, column]
             order = np.argsort(values, kind="stable")
@@ -211,6 +212,13 @@ class TermTable(ExactBuffers):
             self.register_buffer(key, torch.from_numpy(values), persistent=False)
             self.register_buffer(f"order_{key}", torch.from_numpy(order), False)
             self.register_buffer(f"start_{key}", torch.from_numpy(start), False)
+            # Derivative contractions read the other slots in SLOTS order.
+            columns = [
+                "qabc".index(INDEX[slot]) for slot in SLOTS if INDEX[slot] != key
+            ]
+            packed = indices[order][:, columns].T.copy()
+            self.register_buffer(f"indices_{key}", torch.from_numpy(packed), False)
+            self.register_exact(f"coef_{key}", coefficients[order])
 
     def __len__(self) -> int:
         return len(self.coef)

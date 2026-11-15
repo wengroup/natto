@@ -49,9 +49,8 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
         return mapping
 
     maps = torch.stack([rows(s) for s in [out, *inputs]])
-    order = getattr(table, f"order_{INDEX[out]}")
-    indices = torch.stack([getattr(table, INDEX[s])[order] for s in inputs])
-    coefficients = table.exact("coef", like)[order].contiguous()
+    indices = getattr(table, f"indices_{INDEX[out]}")
+    coefficients = table.exact(f"coef_{INDEX[out]}", like)
     starts = getattr(table, f"start_{INDEX[out]}")
     values = [
         (tensors[s] if slots[s].channel else tensors[s].unsqueeze(1)) for s in inputs

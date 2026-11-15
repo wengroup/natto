@@ -94,9 +94,9 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
         return slot.rows.contiguous()
 
     rows = {s: row_map(slots[s]) for s in SLOTS}
-    order = getattr(table, f"order_{INDEX[out]}")
-    index = {s: getattr(table, INDEX[s])[order].contiguous() for s in inputs}
-    coef = table.exact("coef", like)[order].contiguous()
+    packed = getattr(table, f"indices_{INDEX[out]}")
+    index = dict(zip(inputs, packed.unbind(0)))
+    coef = table.exact(f"coef_{INDEX[out]}", like)
     start = getattr(table, f"start_{INDEX[out]}")
 
     def strides(s, t):

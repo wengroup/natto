@@ -1,5 +1,7 @@
 """GPU checks of reduction modes and derivative slots in the TileLang kernel."""
 
+import copy
+
 import pytest
 import torch
 
@@ -13,6 +15,8 @@ from natto.ops.fused import (
     TorchBackend,
     select_backend,
 )
+
+from .helpers import check_gpu_precision
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -53,28 +57,39 @@ def test_contraction_slots(dtype, shared_y):
         )[..., ::2].requires_grad_()
     reference = Contraction(table, events, slots, TorchBackend())
     candidate = Contraction(table, events, slots, select_backend("tilelang"))
-    tolerance = (
-        dict(rtol=2e-4, atol=2e-4)
+    oracle = (
+        Contraction(copy.deepcopy(table).double(), events, slots, TorchBackend())
         if dtype == torch.float32
-        else dict(rtol=1e-10, atol=1e-10)
+        else None
     )
 
     for out in SLOTS:
         inputs = {s: values[s] for s in SLOTS if s != out}
 
-        def evaluate(op):
-            output = op(out, **inputs)
+        def evaluate(op, data=inputs):
+            output = op(out, **data)
             first = torch.autograd.grad(
-                output.square().sum(), tuple(inputs.values()), create_graph=True
+                output.square().sum(), tuple(data.values()), create_graph=True
             )
             second = torch.autograd.grad(
-                sum(g.sum() for g in first), tuple(inputs.values())
+                sum(g.sum() for g in first), tuple(data.values())
             )
 
             return (output, *first, *second)
 
-        for expected, actual in zip(evaluate(reference), evaluate(candidate)):
-            torch.testing.assert_close(actual, expected, **tolerance)
+        expected, actual = evaluate(reference), evaluate(candidate)
+        if dtype == torch.float32:
+            # Preserve quantized input values when measuring arithmetic error.
+            promoted = {
+                slot: value.detach().double().requires_grad_()
+                for slot, value in inputs.items()
+            }
+            accurate = evaluate(oracle, promoted)
+            check_gpu_precision(expected, accurate)
+            check_gpu_precision(actual, accurate)
+        else:
+            for value, ref in zip(actual, expected):
+                torch.testing.assert_close(value, ref, rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -109,6 +124,7 @@ def test_graph_sizes_and_strides_reuse_kernel(monkeypatch, varying):
     factory = kernels._kernel
     compiled = []
     pointers = []
+    prepared = []
 
     def tracked_factory(*args):
         kernel = factory(*args)
@@ -116,15 +132,19 @@ def test_graph_sizes_and_strides_reuse_kernel(monkeypatch, varying):
 
         def launch(*buffers):
             pointers.append([t.data_ptr() for t in buffers[:3]])
+            prepared.append((buffers[4].data_ptr(), buffers[5].data_ptr()))
 
             return kernel(*buffers)
 
         return launch
 
     monkeypatch.setattr(kernels, "_kernel", tracked_factory)
-    table = TermTable([(0, 0, 0, 0, 1.0)], dict(q=2, a=2, b=2, c=2)).cuda()
+    table = TermTable([(0, 0, 0, 0, 1.0)], dict(q=2, a=2, b=2, c=2)).to(
+        device="cuda", dtype=torch.float32
+    )
     for out in SLOTS:
         compiled.clear()
+        prepared.clear()
         for events, atoms, strided in [(9, 4, True), (35, 7, False), (17, 5, True)]:
             slots = dict(
                 g=Slot(torch.arange(events, device="cuda") % atoms, atoms),
@@ -136,7 +156,7 @@ def test_graph_sizes_and_strides_reuse_kernel(monkeypatch, varying):
             for slot in SLOTS:
                 rows = slots[slot].num_rows
                 shape = (rows, 2, 33) if slots[slot].channel else (rows, 2)
-                value = torch.ones(shape, device="cuda")
+                value = torch.ones(shape, device="cuda", dtype=torch.float32)
                 if varying:
                     # Small integers keep exact-count checks while making wrong
                     # row/channel/component strides observable after cache reuse.
@@ -154,3 +174,4 @@ def test_graph_sizes_and_strides_reuse_kernel(monkeypatch, varying):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             assert pointers[-1] == [t.data_ptr() for t in inputs.values()]
         assert all(kernel is compiled[0] for kernel in compiled)
+        assert all(pointer == prepared[0] for pointer in prepared)
