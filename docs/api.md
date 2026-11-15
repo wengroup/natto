@@ -88,7 +88,7 @@ Z2 grading where sector 1 is odd), F channels, and the compact layout.
 | `MessageTP(paths, L1, L2, L3, strategy="dense", parity=False, backend="torch", chunk=2**24)` | module: `forward(x, y, W, sender, receiver, num_receivers)`, the edge TP of the sender features `x[sender]` summed onto receivers; `strategy` is an edge strategy: `fused` forms neither the gathered features nor the messages, the others gather, apply `EdgeTP` and scatter |
 | `natto.ops.fused.Contraction(table, num_events, slots, backend)` | the four-way contraction behind the `fused` strategies; `slots` declares per slot a `Slot(rows, num_rows, channel)`, with rows `Rows.IDENTITY`, `Rows.SINGLE` or an index tensor, and `backend` a `TorchBackend`, `TritonBackend` or `TileLangBackend`: every derivative of it is again one, so derivatives of any order use one operation, on PyTorch or one GPU kernel |
 | `MESSAGE_STRATEGIES` | the edge strategies |
-| backend, chunk | where `fused` runs, chosen when the operator is built (`natto.ops.fused.select_backend`): `torch` (default), `triton` or `tilelang`. GPU backends raise at construction without their optional compiler package and at call time on non-CUDA inputs. TileLang currently supports float32 and float64 and is pending GPU validation. `chunk` is the target number of (row, channel, term) products per PyTorch step, with one row as the minimum unit (so exceeded when channels × terms > chunk, and not a peak-memory bound); other strategies ignore both |
+| backend, chunk | where `fused` runs, chosen when the operator is built (`natto.ops.fused.select_backend`): `torch` (default), `triton` or `tilelang`. GPU backends raise at construction without their optional compiler package and at call time on non-CUDA inputs. TileLang accepts float32 and float64; the recorded GPU acceptance below covers float32. `chunk` is the target number of (row, channel, term) products per PyTorch step, with one row as the minimum unit (so exceeded when channels × terms > chunk, and not a peak-memory bound); other strategies ignore both |
 | `ExactBuffers` | base module whose coefficient buffers are regenerated from float64 on every cast |
 
 All strategies give the same outputs and derivatives; they differ in arithmetic
@@ -110,7 +110,7 @@ operator, `X` and `Y` of a coupling operator, and each copy of the unit vector o
 harmonic operator.
 
 
-### Experimental TileLang backend
+### TileLang backend
 
 The schedule tiles events and channels, accumulating one output component in a
 local fragment. Shared-row derivatives reduce events within a block, and
@@ -123,8 +123,16 @@ are staged through small shared buffers before explicitly owned atomic writes.
 Benchmarking must include dispatch and coefficient/index preparation. No per-edge
 gathered feature or message array is formed.
 
-The implementation is experimental: GPU compilation, numerical validation and
-resource/performance measurements are pending. Tile sizes are initial candidates,
-not measured optima. The GPU message and atom tests run both backends through
-value, first-derivative and second-derivative comparisons. Use
-`dev/ops/bench_tp.py --backend tilelang` with the fused strategy for comparisons.
+Float32 GPU acceptance passed on the RTX 5090 for both backends, including
+operator values, first and second derivatives, and CarNet nonmagnetic model and
+checkpoint/ASE integration (`261115-schedule-final`, acceptance job 17460).
+Float64 PyTorch supplies the numerical reference; the fused GPU acceptance runs
+use float32. Graph-size and stride tests verify kernel reuse without input packing.
+
+The fixed TileLang schedule uses four ordinary events by 32 channels with 128
+threads; shared-row reductions retain 32 events. This schedule was selected from
+measured candidates, not an exhaustive search. The archived screening and paired
+model comparisons are under `/home/mjwen/playground/carnet_dev/261115-schedule-final/`.
+Performance remains device- and workload-dependent. Use
+`dev/ops/bench_tp.py --backend tilelang` with the fused strategy for operator
+comparisons; CarNet provides model-only energy/force and training benchmarks.

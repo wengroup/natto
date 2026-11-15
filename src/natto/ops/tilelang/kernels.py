@@ -5,7 +5,6 @@ output rows reduce events within the block before global accumulation; outputs
 without a channel axis reduce channels within the block. No gathered feature or
 message array is materialized. Row counts and input strides are runtime values;
 transposed weights are read directly without packing.
-This initial schedule requires GPU validation and tuning before production use.
 """
 
 import tilelang
@@ -68,7 +67,7 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
         shared,
         slots[out].rows is not Rows.IDENTITY,
         slots[out].channel,
-        32 if shared else 8,
+        32 if shared else 4,
         32,
     )
     kernel(*values, maps, indices, coefficients, starts, target)

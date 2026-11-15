@@ -113,13 +113,14 @@ def contract(op: Contraction, out: SlotName, tensors: dict) -> torch.Tensor:
     channel_blocks = triton.cdiv(num_channels, BLOCK_F) if slots[out].channel else 1
     grid = (triton.cdiv(op.num_events, block), channel_blocks)
     a, b, c = (tensors[s] for s in inputs)
+    # One warp covers the 32-channel tile without idle warps.
     _contract_kernel[grid](
         result, a, b, c, rows[out], rows[inputs[0]], rows[inputs[1]], rows[inputs[2]],
         index[inputs[0]], index[inputs[1]], index[inputs[2]], coef, start,
         output_width, op.num_events, num_channels, *strides(out, result),
         *strides(inputs[0], a), *strides(inputs[1], b), *strides(inputs[2], c),
         OUT_CHANNEL=slots[out].channel, ATOMIC=out_rows is not Rows.IDENTITY,
-        EVENTS=block, BLOCK=BLOCK_F,
+        EVENTS=block, BLOCK=BLOCK_F, num_warps=1,
     )  # fmt: skip
 
     return result
