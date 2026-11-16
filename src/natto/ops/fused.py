@@ -213,6 +213,9 @@ class TermTable(ExactBuffers):
             + coefficients.tobytes()
             + repr(sorted(sizes.items())).encode()
         ).hexdigest()
+        # Immutable CPU indices survive device moves; generation never copies GPU
+        # metadata back to the host. Coefficients still come from ExactBuffers.
+        self.component_indices = tuple(tuple(int(v) for v in row) for row in indices)
         self.register_exact("coef", coefficients)
         for column, key in enumerate("qabc"):
             values = indices[:, column]

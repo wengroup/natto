@@ -178,11 +178,15 @@ def _candidates(backend, op, out):
             if shared
             else replace(default, block_e=8)
         )
-    algorithms = (
-        ("direct", "harmonic") if op.harmonic_groups(out) is not None else ("direct",)
+    arithmetics = (
+        ("direct", "harmonic_first")
+        if op.harmonic_groups(out) is not None
+        else ("direct",)
     )
 
-    return [replace(s, algorithm=a) for s in (default, alternate) for a in algorithms]
+    return [
+        replace(s, contraction=a) for s in (default, alternate) for a in arithmetics
+    ]
 
 
 def _sample(op, tensors):

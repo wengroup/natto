@@ -17,9 +17,8 @@ import triton.language as tl
 from natto.ops.fused import INDEX, SLOTS, Contraction, Rows, Slot, SlotName
 from natto.ops.gpu import (
     _receiver_groups,
+    _resolve_execution,
     _selected_schedule,
-    _use_harmonic,
-    _use_receiver,
 )
 
 
@@ -29,7 +28,7 @@ def _contract_kernel(
     start, permutation, offsets, num_comp, num_events, F,
     so_r, so_f, so_k, sa_r, sa_f, sa_k, sb_r, sb_f, sb_k, sc_r, sc_f, sc_k,
     OUT_CHANNEL: tl.constexpr, ATOMIC: tl.constexpr, EVENTS: tl.constexpr,
-    BLOCK: tl.constexpr, GROUPED: tl.constexpr,
+    BLOCK: tl.constexpr, GROUPED: tl.constexpr, PARTIAL: tl.constexpr,
 ):  # fmt: skip
     """Out[r_out, f, o] (+)= sum_events sum_n k A[r_a, f, ia] B[r_b, f, ib] C[r_c, f, ic]
     over the terms n of component o; without OUT_CHANNEL, summed over f too."""
@@ -40,7 +39,10 @@ def _contract_kernel(
     else:
         e0 = tl.program_id(0) * EVENTS
         e1 = tl.minimum(e0 + EVENTS, num_events)
-        r_out = tl.load(rows_out + e0).to(tl.int64)
+        if PARTIAL:
+            r_out = tl.program_id(0).to(tl.int64)
+        else:
+            r_out = tl.load(rows_out + e0).to(tl.int64)
     if OUT_CHANNEL:
         f = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
         f_blocks = 1
@@ -67,7 +69,8 @@ def _contract_kernel(
                     vb = tl.load(b_base + ib * sb_k, mask=mask, other=0.0)
                     vc = tl.load(c_base + ic * sc_k, mask=mask, other=0.0)
                     acc += tl.load(coef + n) * va * vb * vc
-        if hi > lo:
+        # Partial buffers are uninitialized: write unused components as zero too.
+        if PARTIAL or hi > lo:
             if OUT_CHANNEL:
                 target = Out + r_out * so_r + f * so_f + o * so_k
                 if ATOMIC:
@@ -106,7 +109,9 @@ def contract(
     if not op.num_events or not len(table) or 0 in shape:
         return like.new_zeros(shape)
     schedule = schedule or _selected_schedule("triton", op, out, tensors)
-    result = like.new_zeros(shape)
+    execution = _resolve_execution(schedule, op, out)
+    two_stage = execution.two_stage
+    result = like.new_empty(shape) if two_stage else like.new_zeros(shape)
 
     def row_map(slot: Slot) -> torch.Tensor:
         if slot.rows is Rows.IDENTITY:
@@ -117,16 +122,11 @@ def contract(
         return slot.rows.contiguous()
 
     rows = {s: row_map(slots[s]) for s in SLOTS}
-    groups = op.harmonic_groups(out) if _use_harmonic(schedule, op) else None
+    groups = execution.harmonic_groups
     if groups is not None:
         _launch_harmonic(op, out, tensors, result, rows, groups, schedule)
 
         return result
-    packed = getattr(table, f"indices_{INDEX[out]}")
-    index = dict(zip(inputs, packed.unbind(0)))
-    coef = table.exact(f"coef_{INDEX[out]}", like)
-    start = getattr(table, f"start_{INDEX[out]}")
-
     # the mappings are as the caller declares them, never read back from the GPU:
     # rows that several events may write take atomics; when every event writes
     # one row, a program first sums a block of events
@@ -135,25 +135,66 @@ def contract(
     channel_blocks = (
         triton.cdiv(num_channels, schedule.block_f) if slots[out].channel else 1
     )
-    grouped = _use_receiver(schedule, op, out)
+    grouped = execution.receiver
     permutation, offsets = rows[out], rows[out]  # unused in the direct kernel
     if grouped:
         permutation, offsets = _receiver_groups(op)
     programs = slots[out].num_rows if grouped else triton.cdiv(op.num_events, block)
     grid = (programs, channel_blocks)
+    target = like.new_empty((programs, *shape[1:])) if two_stage else result
     a, b, c = (tensors[s] for s in inputs)
-    # One warp covers the 32-channel tile without idle warps.
-    _contract_kernel[grid](
-        result, a, b, c, rows[out], rows[inputs[0]], rows[inputs[1]], rows[inputs[2]],
-        index[inputs[0]], index[inputs[1]], index[inputs[2]], coef, start,
-        permutation, offsets, output_width, op.num_events, num_channels,
-        *_strides(slots[out], result),
-        *_strides(slots[inputs[0]], a), *_strides(slots[inputs[1]], b),
-        *_strides(slots[inputs[2]], c),
-        OUT_CHANNEL=slots[out].channel,
-        ATOMIC=not grouped and out_rows is not Rows.IDENTITY, GROUPED=grouped,
-        EVENTS=block, BLOCK=schedule.block_f, num_warps=schedule.num_warps,
-    )  # fmt: skip
+    if execution.contraction == "generated":
+        from natto.ops.codegen import expressions
+        from natto.ops.triton.generated import kernel
+
+        plan = expressions(
+            table.component_indices,
+            "qabc".index(INDEX[out]),
+            tuple("qabc".index(INDEX[s]) for s in inputs),
+            output_width,
+        )
+        kernel(plan)[grid](
+            target,
+            a,
+            b,
+            c,
+            rows[out],
+            rows[inputs[0]],
+            rows[inputs[1]],
+            rows[inputs[2]],
+            table.exact("coef", like),
+            op.num_events,
+            num_channels,
+            *_strides(slots[out], target),
+            *_strides(slots[inputs[0]], a),
+            *_strides(slots[inputs[1]], b),
+            *_strides(slots[inputs[2]], c),
+            OUT_CHANNEL=slots[out].channel,
+            ATOMIC=not two_stage and out_rows is not Rows.IDENTITY,
+            PARTIAL=two_stage,
+            EVENTS=block,
+            BLOCK=schedule.block_f,
+            num_warps=schedule.num_warps,
+        )
+    else:
+        packed = getattr(table, f"indices_{INDEX[out]}")
+        index = dict(zip(inputs, packed.unbind(0)))
+        coef = table.exact(f"coef_{INDEX[out]}", like)
+        start = getattr(table, f"start_{INDEX[out]}")
+        _contract_kernel[grid](
+            target, a, b, c, rows[out], rows[inputs[0]], rows[inputs[1]], rows[inputs[2]],
+            index[inputs[0]], index[inputs[1]], index[inputs[2]], coef, start,
+            permutation, offsets, output_width, op.num_events, num_channels,
+            *_strides(slots[out], target),
+            *_strides(slots[inputs[0]], a), *_strides(slots[inputs[1]], b),
+            *_strides(slots[inputs[2]], c),
+            OUT_CHANNEL=slots[out].channel,
+            ATOMIC=not grouped and not two_stage and out_rows is not Rows.IDENTITY,
+            GROUPED=grouped, PARTIAL=two_stage,
+            EVENTS=block, BLOCK=schedule.block_f, num_warps=schedule.num_warps,
+        )  # fmt: skip
+    if two_stage:
+        torch.sum(target, dim=0, keepdim=True, out=result)
 
     return result
 

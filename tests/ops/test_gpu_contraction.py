@@ -23,10 +23,27 @@ from .helpers import check_gpu_precision
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("shared_y", [False, True])
 @pytest.mark.parametrize("backend", ["triton", "tilelang"])
-@pytest.mark.parametrize("harmonic", [False, True])
-def test_contraction_slots(dtype, shared_y, backend, harmonic):
+@pytest.mark.parametrize(
+    "harmonic, generated",
+    [(False, False), (True, False), (False, True)],
+    ids=["direct", "harmonic", "generated"],
+)
+def test_contraction_slots(dtype, shared_y, backend, harmonic, generated):
     """Check every output slot, partial tiles, unused components and strided inputs."""
+    if generated and dtype != torch.float32:
+        pytest.skip("Generated GPU acceptance uses float32 with a float64 Torch oracle")
     pytest.importorskip(backend)
+    from natto.ops import TileLangSchedule, TritonSchedule, gpu_execution
+
+    schedule = TritonSchedule if backend == "triton" else TileLangSchedule
+    with gpu_execution(
+        **{backend: schedule(contraction="generated" if generated else "default")}
+    ):
+        _check_contraction_slots(dtype, shared_y, backend, harmonic)
+
+
+def _check_contraction_slots(dtype, shared_y, backend, harmonic):
+    """Check values and two derivatives under the caller's execution policy."""
     events, channels = 35, 33
     table = TermTable(
         [
@@ -81,7 +98,8 @@ def test_contraction_slots(dtype, shared_y, backend, harmonic):
 
             return (output, *first, *second)
 
-        expected, actual = evaluate(reference), evaluate(candidate)
+        expected = evaluate(reference)
+        actual = evaluate(candidate)
         if dtype == torch.float32:
             # Preserve quantized input values when measuring arithmetic error.
             promoted = {
@@ -120,15 +138,24 @@ def test_empty_contraction(events, empty_terms):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("varying", [False, True])
-@pytest.mark.parametrize("harmonic", [False, True])
-def test_graph_sizes_and_strides_reuse_kernel(monkeypatch, varying, harmonic):
+@pytest.mark.parametrize(
+    "harmonic, generated",
+    [(False, False), (True, False), (False, True)],
+    ids=["direct", "harmonic", "generated"],
+)
+def test_graph_sizes_and_strides_reuse_kernel(
+    monkeypatch, varying, harmonic, generated
+):
     """TileLang graph-size/layout changes must not recompile or pack inputs."""
     pytest.importorskip("tilelang")
+    from natto.ops import TileLangSchedule
+    from natto.ops.tilelang import generated as generated_kernels
     from natto.ops.tilelang import harmonic as harmonic_kernels
     from natto.ops.tilelang import kernels
 
     factory = kernels._kernel
     harmonic_factory = harmonic_kernels.kernel
+    generated_factory = generated_kernels.kernel
     compiled = []
     pointers = []
     prepared = []
@@ -145,14 +172,24 @@ def test_graph_sizes_and_strides_reuse_kernel(monkeypatch, varying, harmonic):
 
         return launch
 
-    monkeypatch.setattr(
-        kernels, "_kernel", lambda *args: tracked_factory(factory, *args)
-    )
+    # Generated arithmetic delegates to the shared kernel; track its outer
+    # factory only, rather than wrapping the same launch twice.
+    if not generated:
+        monkeypatch.setattr(
+            kernels, "_kernel", lambda *args: tracked_factory(factory, *args)
+        )
     monkeypatch.setattr(
         harmonic_kernels,
         "kernel",
         lambda *args: tracked_factory(harmonic_factory, *args),
     )
+
+    def track_generated(plan):
+        factory = generated_factory(plan)
+
+        return lambda *args: tracked_factory(factory, *args)
+
+    monkeypatch.setattr(generated_kernels, "kernel", track_generated)
     table = TermTable(
         [(0, 0, 0, 0, 1.0)], dict(q=2, a=2, b=2, c=2), harmonic=harmonic
     ).to(device="cuda", dtype=torch.float32)
@@ -184,7 +221,14 @@ def test_graph_sizes_and_strides_reuse_kernel(monkeypatch, varying, harmonic):
             op = Contraction(table, events, slots, TorchBackend())
             inputs = {s: values[s] for s in SLOTS if s != out}
             expected = op.backend.contract(op, out, inputs)
-            actual = kernels.contract(op, out, inputs)
+            actual = kernels.contract(
+                op,
+                out,
+                inputs,
+                schedule=TileLangSchedule(
+                    contraction="generated" if generated else "default"
+                ),
+            )
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             assert pointers[-1] == [t.data_ptr() for t in inputs.values()]
         assert all(kernel is compiled[0] for kernel in compiled)
@@ -243,7 +287,113 @@ def test_receiver_grouped_derivatives(events, backend, out_channel):
     reference = evaluate(Contraction(table, events, slots, TorchBackend()), values)
     op = Contraction(table, events, slots, select_backend(backend))
     schedule = TritonSchedule if backend == "triton" else TileLangSchedule
-    with gpu_execution(**{backend: schedule(algorithm="receiver")}):
+    with gpu_execution(
+        **{
+            backend: schedule(
+                contraction="direct", message_reduction="receiver_grouped"
+            )
+        }
+    ):
         actual = evaluate(op, values)
     check_gpu_precision(reference, accurate)
     check_gpu_precision(actual, accurate)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("backend", ["triton", "tilelang"])
+@pytest.mark.parametrize(
+    "events, arithmetic",
+    [(0, "direct"), (1, "direct"), (137, "direct"), (137, "generated")],
+)
+def test_two_stage_shared_weights(backend, events, arithmetic):
+    """Partial shared-weight sums preserve strided inputs and higher derivatives."""
+    pytest.importorskip(backend)
+    from natto.ops import TileLangSchedule, TritonSchedule, gpu_execution
+
+    torch.manual_seed(29)
+    channels = 40
+    table = TermTable(
+        [(0, 0, 0, 0, 0.5), (0, 1, 1, 1, -0.25), (1, 0, 1, 0, 0.75)],
+        dict(q=3, a=3, b=3, c=3),
+    ).to(device="cuda", dtype=torch.float32)
+    slots = {s: Slot(Rows.IDENTITY, events) for s in SLOTS}
+    slots["w"] = Slot(Rows.SINGLE, 1)
+    values = {
+        s: torch.randn(events, channels, 6, device="cuda", dtype=torch.float32)[
+            ..., ::2
+        ].requires_grad_()
+        for s in SLOTS
+        if s != "w"
+    }
+
+    def evaluate(op, data):
+        result = op("w", **data)
+        first = torch.autograd.grad(
+            result.square().mean(), tuple(data.values()), create_graph=True
+        )
+        second = torch.autograd.grad(
+            sum(value.sum() for value in first), tuple(data.values())
+        )
+
+        return (result, *first, *second)
+
+    oracle = Contraction(copy.deepcopy(table).double(), events, slots, TorchBackend())
+    promoted = {
+        name: value.detach().double().requires_grad_() for name, value in values.items()
+    }
+    accurate = evaluate(oracle, promoted)
+    check_gpu_precision(
+        evaluate(Contraction(table, events, slots, TorchBackend()), values), accurate
+    )
+    schedule = TritonSchedule if backend == "triton" else TileLangSchedule
+    op = Contraction(table, events, slots, select_backend(backend))
+    with gpu_execution(
+        **{backend: schedule(weight_reduction="two_stage", contraction=arithmetic)}
+    ):
+        actual = evaluate(op, values)
+    check_gpu_precision(actual, accurate)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_tilelang_generated_source_lifetime():
+    """Factory eviction releases source despite compiler-retained macro objects."""
+    pytest.importorskip("tilelang")
+    import gc
+    import linecache
+    import weakref
+
+    from natto.ops.tilelang.generated import kernel
+
+    gc.collect()
+    before = set(linecache.cache)
+    plan = (((((0, 0), (1, 0)), ((137, 2, 0),)),),)
+    factory = kernel(plan)
+    owner = weakref.ref(factory)
+    filenames = {
+        name
+        for name in set(linecache.cache).difference(before)
+        if name.startswith("<natto-generated-")
+    }
+    assert len(filenames) == 1
+    # Populate the real compiler cache, not just the outer Python LRU.
+    compiled = factory(
+        (1, 1),
+        (1, 1),
+        (1, 1),
+        (1, 1),
+        1,
+        138,
+        "float32",
+        False,
+        False,
+        True,
+        4,
+        32,
+        128,
+        False,
+    )
+    del compiled, factory
+    kernel.cache_clear()
+    gc.collect()
+    assert owner() is None
+    assert not filenames.intersection(linecache.cache)

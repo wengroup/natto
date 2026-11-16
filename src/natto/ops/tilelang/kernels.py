@@ -14,9 +14,8 @@ import torch
 from natto.ops.fused import INDEX, SLOTS, Contraction, Rows, SlotName
 from natto.ops.gpu import (
     _receiver_groups,
+    _resolve_execution,
     _selected_schedule,
-    _use_harmonic,
-    _use_receiver,
 )
 
 
@@ -48,7 +47,9 @@ def contract(
     if not op.num_events or not len(table) or 0 in shape:
         return like.new_zeros(shape)
     schedule = schedule or _selected_schedule("tilelang", op, out, tensors)
-    result = like.new_zeros(shape)
+    execution = _resolve_execution(schedule, op, out)
+    two_stage = execution.two_stage
+    result = like.new_empty(shape) if two_stage else like.new_zeros(shape)
 
     def rows(s):
         mapping = slots[s].rows
@@ -64,20 +65,34 @@ def contract(
         (tensors[s] if slots[s].channel else tensors[s].unsqueeze(1)) for s in inputs
     ]
     target = result if slots[out].channel else result.unsqueeze(1)
-    groups = op.harmonic_groups(out) if _use_harmonic(schedule, op) else None
+    groups = execution.harmonic_groups
     if groups is not None:
         _launch_harmonic(op, out, values, maps, target, groups, channels, schedule)
 
         return result
-    if _use_receiver(schedule, op, out):
+    if execution.receiver:
         _launch_receiver(op, out, values, maps, target, channels, schedule)
 
         return result
-    indices = getattr(table, f"indices_{INDEX[out]}")
-    coefficients = table.exact(f"coef_{INDEX[out]}", like)
-    starts = getattr(table, f"start_{INDEX[out]}")
     shared = slots[out].rows is Rows.SINGLE
-    kernel = _kernel(
+    if two_stage:
+        parts = (op.num_events + schedule.shared_events - 1) // schedule.shared_events
+        # Every partial component is written, including those without terms.
+        target = like.new_empty((parts, *shape[1:]))
+    factory = _kernel
+    generated = execution.contraction == "generated"
+    if generated:
+        from natto.ops.codegen import expressions
+        from natto.ops.tilelang.generated import kernel as generated_kernel
+
+        plan = expressions(
+            table.component_indices,
+            "qabc".index(INDEX[out]),
+            tuple("qabc".index(INDEX[s]) for s in inputs),
+            shape[-1],
+        )
+        factory = generated_kernel(plan)
+    kernel = factory(
         tuple(values[0].shape[1:]),
         tuple(values[1].shape[1:]),
         tuple(values[2].shape[1:]),
@@ -91,8 +106,21 @@ def contract(
         schedule.shared_events if shared else schedule.block_e,
         schedule.block_f,
         schedule.threads,
+        two_stage,
     )
-    kernel(*values, maps, indices, coefficients, starts, target)
+    # Both arithmetic variants share one buffer interface. Generated arithmetic
+    # ignores Index/Start; these are existing table views, with no new packing.
+    coefficient_name = "coef" if generated else f"coef_{INDEX[out]}"
+    kernel(
+        *values,
+        maps,
+        getattr(table, f"indices_{INDEX[out]}"),
+        table.exact(coefficient_name, like),
+        getattr(table, f"start_{INDEX[out]}"),
+        target,
+    )
+    if two_stage:
+        torch.sum(target, dim=0, keepdim=True, out=result)
 
     return result
 
@@ -159,8 +187,38 @@ def _launch_receiver(op, out, values, maps, target, channels, schedule):
     )
 
 
-@tilelang.jit(target="cuda", execution_backend="tvm_ffi")
-def _kernel(
+@T.macro
+def _direct_arithmetic(
+    A,
+    B,
+    C,
+    RowsMap,
+    Index,
+    Coef,
+    Start,
+    acc,
+    be,
+    bf,
+    o,
+    events,
+    channels,
+    block_e,
+    block_f,
+):
+    for n in T.serial(Start[o], Start[o + 1]):
+        for i, j in T.Parallel(block_e, block_f):
+            e = be * block_e + i
+            f = bf * block_f + j
+            if e < events and f < channels:
+                acc[i, j] += (
+                    Coef[n]
+                    * A[RowsMap[1, e], f if A.shape[1] != 1 else 0, Index[0, n]]
+                    * B[RowsMap[2, e], f if B.shape[1] != 1 else 0, Index[1, n]]
+                    * C[RowsMap[3, e], f if C.shape[1] != 1 else 0, Index[2, n]]
+                )
+
+
+def _build_kernel(
     a_dims,
     b_dims,
     c_dims,
@@ -174,6 +232,8 @@ def _kernel(
     block_e,
     block_f,
     threads,
+    partial,
+    arithmetic=_direct_arithmetic,
 ):
     """Specialize only model dimensions and schedule, never graph sizes/strides."""
     events = T.dynamic("events")
@@ -214,24 +274,33 @@ def _kernel(
             scalar = T.alloc_shared((1,), dtype)
             tx = T.get_thread_binding()
             T.clear(acc)
-            for n in T.serial(Start[o], Start[o + 1]):
-                for i, j in T.Parallel(block_e, block_f):
-                    e = be * block_e + i
-                    f = bf * block_f + j
-                    if e < events and f < channels:
-                        acc[i, j] += (
-                            Coef[n]
-                            * A[RowsMap[1, e], f if a_shape[1] != 1 else 0, Index[0, n]]
-                            * B[RowsMap[2, e], f if b_shape[1] != 1 else 0, Index[1, n]]
-                            * C[RowsMap[3, e], f if c_shape[1] != 1 else 0, Index[2, n]]
-                        )
+            arithmetic(
+                A,
+                B,
+                C,
+                RowsMap,
+                Index,
+                Coef,
+                Start,
+                acc,
+                be,
+                bf,
+                o,
+                events,
+                channels,
+                block_e,
+                block_f,
+            )
             if shared:
                 T.reduce_sum(acc, by_channel, dim=0)
                 if out_channel:
                     T.copy(by_channel, reduced)
                     T.sync_threads()
                     if tx < block_f and bf * block_f + tx < channels:
-                        T.atomic_add(Out[0, bf * block_f + tx, o], reduced[tx])
+                        if partial:
+                            Out[be, bf * block_f + tx, o] = reduced[tx]
+                        else:
+                            T.atomic_add(Out[0, bf * block_f + tx, o], reduced[tx])
                 else:
                     T.reduce_sum(by_channel, total, dim=0)
                     T.copy(total, scalar)
@@ -257,3 +326,6 @@ def _kernel(
                         T.atomic_add(Out[RowsMap[0, e], 0, o], reduced_events[tx])
 
     return main
+
+
+_kernel = tilelang.jit(target="cuda", execution_backend="tvm_ffi")(_build_kernel)

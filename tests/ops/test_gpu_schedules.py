@@ -130,17 +130,17 @@ def test_calibration_reference_bounds_indexed_storage():
 @pytest.mark.parametrize("backend", ["triton", "tilelang"])
 def test_manual_schedule_derivatives(backend):
     pytest.importorskip(backend)
-    from .test_gpu_contraction import test_contraction_slots
+    from .test_gpu_contraction import _check_contraction_slots
 
     schedules = dict(
         triton=TritonSchedule(block_f=16, num_warps=4, shared_events=128),
         tilelang=TileLangSchedule(block_e=8, block_f=64, threads=64, shared_events=64),
     )
-    for algorithm in ("direct", "harmonic"):
+    for arithmetic in ("direct", "harmonic_first"):
         with gpu_execution(
-            **{backend: replace(schedules[backend], algorithm=algorithm)}
+            **{backend: replace(schedules[backend], contraction=arithmetic)}
         ):
-            test_contraction_slots(torch.float32, True, backend, True)
+            _check_contraction_slots(torch.float32, True, backend, True)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -149,7 +149,7 @@ def test_tuned_profile_derivatives(tmp_path, backend, monkeypatch):
     pytest.importorskip(backend)
     from natto.ops import tuning
 
-    from .test_gpu_contraction import test_contraction_slots
+    from .test_gpu_contraction import _check_contraction_slots
 
     candidates, launch = tuning._candidates, tuning._launch
 
@@ -158,7 +158,7 @@ def test_tuned_profile_derivatives(tmp_path, backend, monkeypatch):
 
     def corrupt_candidate(name, op, out, tensors, schedule):
         result = launch(name, op, out, tensors, schedule)
-        if schedule.algorithm == "default":
+        if schedule.contraction == "default":
             return result + 1e6
 
         return result
@@ -167,7 +167,7 @@ def test_tuned_profile_derivatives(tmp_path, backend, monkeypatch):
     monkeypatch.setattr(tuning, "_launch", corrupt_candidate)
     path = tmp_path / "profile.json"
     with tune_gpu(path, warmup=1, repeats=3) as profile:
-        test_contraction_slots(torch.float32, True, backend, True)
+        _check_contraction_slots(torch.float32, True, backend, True)
     assert {key["output"] for key, _ in profile.entries.values()} == {
         "g",
         "x",
@@ -176,7 +176,7 @@ def test_tuned_profile_derivatives(tmp_path, backend, monkeypatch):
     }
     loaded = GPUProfile.load(path)
     with gpu_execution(profile=loaded):
-        test_contraction_slots(torch.float32, True, backend, True)
+        _check_contraction_slots(torch.float32, True, backend, True)
     assert loaded.hits and loaded.misses == 0
     trials = [
         json.loads(line)
@@ -184,5 +184,41 @@ def test_tuned_profile_derivatives(tmp_path, backend, monkeypatch):
     ]
     assert any(row["status"] == "rejected" for row in trials)
     assert all(
-        schedule.algorithm != "default" for _, schedule in loaded.entries.values()
+        schedule.contraction != "default" for _, schedule in loaded.entries.values()
     )
+
+
+@pytest.mark.parametrize("schedule_type", [TritonSchedule, TileLangSchedule])
+def test_independent_reductions_and_arithmetic(schedule_type):
+    # Both backends reject unavailable compositions before launching any work.
+    for arithmetic in ("default", "harmonic_first", "generated"):
+        with pytest.raises(ValueError):
+            schedule_type(contraction=arithmetic, message_reduction="receiver_grouped")
+    table = TermTable([(0, 0, 0, 0, 1)], dict(q=1, a=1, b=1, c=1))
+    events = 137
+    slots = dict(
+        g=Slot(torch.arange(events) % 31, 31),
+        x=Slot(Rows.IDENTITY, events),
+        w=Slot(Rows.SINGLE, 1),
+        y=Slot(Rows.IDENTITY, events, channel=False),
+    )
+    op = Contraction(table, events, slots, TorchBackend())
+    schedule = schedule_type(
+        contraction="direct",
+        message_reduction="receiver_grouped",
+        weight_reduction="two_stage",
+    )
+    message = gpu._resolve_execution(schedule, op, "g")
+    weights = gpu._resolve_execution(schedule, op, "w")
+    assert message.receiver and not message.two_stage
+    assert weights.two_stage and not weights.receiver
+    generated = gpu._resolve_execution(
+        schedule_type(contraction="generated", weight_reduction="two_stage"), op, "w"
+    )
+    assert generated.contraction == "generated" and generated.two_stage
+    harmonic = gpu._resolve_execution(
+        schedule_type(contraction="harmonic_first", weight_reduction="two_stage"),
+        op,
+        "w",
+    )
+    assert harmonic.contraction == "direct" and harmonic.two_stage

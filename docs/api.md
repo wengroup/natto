@@ -130,21 +130,122 @@ with gpu_execution(profile="gpu-profile.json") as profile:
 print(profile.hits, profile.misses)
 ```
 
+Execution choices are independent schedule fields on both backends:
+
+- `contraction`: `default`, `direct`, `harmonic_first`, or `generated`.
+- `message_reduction`: `atomic` (default) or `receiver_grouped`.
+- `weight_reduction`: `atomic` (default) or `two_stage`.
+
+Receiver reduction currently requires `contraction="direct"`; unsupported
+combinations raise at schedule construction, including `default` with `receiver_grouped`.
+Weight reduction can be combined with every arithmetic choice. Harmonic arithmetic
+falls back to direct for ineligible slots and two-stage shared-weight outputs;
+generated arithmetic is preserved for two-stage outputs. Both backends use the
+same slot resolver. These fields select existing kernels, not new compositions.
+
+This replaces `algorithm` and `shared_reduction`. Saved profiles use schema 2;
+recalibrate older profiles rather than reusing schema-1 settings.
+
 `TileLangSchedule` controls event/channel tiles, threads and shared-row tiles.
 Both schedule classes validate a bounded set of supported settings; their
-`algorithm` is `default`, `direct` or `harmonic`. `default` preserves the operator
+`contraction` is `default`, `direct` or `harmonic_first`. `default` preserves the operator
 strategy. A manual backend schedule takes precedence over a profile. Harmonic
 execution requires a channel-free harmonic input; atom and harmonic-output
 contractions retain direct execution.
 
-Both backends additionally accept `algorithm="receiver"` in their schedule as
+Both backends also accept `contraction="generated"` as an explicit experiment.
+For each output component, the generator groups terms by a repeated pair of
+input components and emits a factored expression, for example
+`A[a] * B[b] * (k0 * C[c0] + k1 * C[c1])`. Each required input component is loaded
+once in that expression. All three possible pairs are considered; the one with
+the fewest groups is selected, with deterministic tie breaking. This reduces
+scalar multiplications and removes the runtime term loop and component-index
+loads. It is a local algebraic heuristic, not an optimal expression search.
+
+The generated paths use the same event/channel schedules and row reductions as
+direct execution. They cover all four derivative slots through the existing
+autograd contraction identity. Learned and radial weights remain independent
+inputs; only the coupling expression is specialized. Coefficients are loaded
+from their preserved float64 sources at the execution dtype, never baked from a
+rounded float32 buffer. There is no numerical threshold for dropping terms.
+
+Generation and compilation are cached for a fixed coupling structure. Graph row
+counts and strides remain runtime inputs; changes in geometry do not regenerate
+the formulas. Generated source is kept inspectable for compiler diagnostics
+while its owning callable is live, then removed from `linecache` after the last
+owner is collected. Identical sources share ownership, and failed generation
+releases its entry. For TileLang, the returned factory owns the source because
+the compiler can retain parsed macro objects independently.
+
+TileLang direct and generated arithmetic use one execution builder for grid
+layout, fragments, reductions, synchronization and output writes. Arithmetic is
+supplied through a compile-time macro; the generated module no longer duplicates
+the execution body in a string template. Each generated factory has its own JIT
+cache, scoped by the existing bounded factory cache.
+Larger coupling tables can increase compilation time and register pressure, so
+this option is excluded from automatic candidate enumeration and does not change
+defaults. Measure warmed-up whole-model time and peak memory on the target device.
+With `weight_reduction="two_stage"`, generated shared-weight outputs use the
+same partial-buffer reduction as direct execution.
+
+The RTX 5090 pilot (2026-11-16) compared identical NaCl models with 1,000 atoms,
+128 channels and two layers. Each entry below is the median of three independent
+trial medians (five warmup steps and 20 measured steps per trial). Timings include
+model execution and dispatch, exclude neighbor construction and cold compilation,
+and measure energy **and forces** for inference. Baselines use the existing direct
+schedules, without changing their tile settings.
+
+| Backend | L | Energy/forces, direct → generated (ms) | Training, direct → generated (ms) |
+|---|---:|---:|---:|
+| Triton | 2 | 13.78 → 14.17 | 46.29 → 45.27 |
+| TileLang | 2 | 16.06 → 15.19 | 52.06 → 46.09 |
+| Triton | 3 | 28.93 → 24.26 | 116.35 → 85.96 |
+| TileLang | 3 | 40.26 → 33.66 | 153.36 → 119.20 |
+
+Peak allocated GPU memory was unchanged in every completed pair: approximately
+892/1,525 MiB for L=2 inference/training and 1,680/2,608 MiB for L=3 on both backends.
+Both backends passed all-slot first/second derivatives and L=2 whole-model
+energy, force, stress and force-loss parameter-gradient acceptance (two/three
+layers). Worst whole-model normalized error against same-input float64 PyTorch
+was 1.03e-6; tolerances were unchanged. Final GPU regression checks also cover
+generated TileLang kernel reuse across graph sizes/strides and generated
+two-stage shared-weight reductions. The extended TileLang L=3 run additionally
+passed whole-model energy, force, stress and force-loss parameter-gradient
+acceptance at two layers, with worst normalized error 7.94e-7 against the
+same-input float64 PyTorch reference and unchanged tolerances.
+
+Cold setup is a significant limitation. The initial Triton L=3 case completed
+energy/force setup in about 186 seconds but exhausted its 240-second case budget
+before training completed. One continuation using the compiler cache completed
+all paired trials. TileLang L=3 exhausted the same budget on both initial
+attempts. A subsequent run allowed 20 minutes for whole-model acceptance and
+cold compilation, and 10 minutes per benchmark process; it passed correctness
+and completed all three paired trials without changing the implementation.
+The earlier failures were setup-budget limits, not numerical failures.
+Compilation and warmup remain excluded from the table above. Keep generated
+arithmetic opt-in; cold compilation still takes several minutes at L=3.
+
+Reproduction and provenance are under
+`/home/mjwen/playground/carnet_dev/261116-generated-arithmetic-r2/` (job 17512,
+L=2 timings and whole-model acceptance), `261116-generated-acceptance/`
+(job 17513, final source and 12 passing GPU regression cases),
+`261116-generated-l3/` (job 17514, completed Triton L=3 pairs), and
+`261116-generated-l3-tilelang/` (job 17541, bounded TileLang continuation).
+The completed TileLang L=3 measurements and additional whole-model acceptance
+are in `261116-tilelang-l3-long/` (job 17542), with `acceptance.json`,
+`summary.jsonl`, and separate setup/warmup records in `setup.jsonl`.
+Each directory contains `submit.py`, immutable source snapshots, hashes, logs
+and JSONL results. The initial selection-only failure is retained separately
+as job 17511; no GPU test ran in that attempt.
+
+Both backends additionally accept `contraction="direct", message_reduction="receiver_grouped"` in their schedule as
 an explicit experiment. Indexed `g` outputs group events by receiver and accumulate locally
 before writing; all other outputs use direct execution. Inputs keep their original
 edge order. Sorting and offsets are prepared inside the contraction call and reused
 within its autograd graph, including higher derivatives. They are not cached across
 model calls or neighbor-list updates. This option does not change the default and
 is not included in automatic candidate enumeration; compare whole-model runtime
-and peak memory with `algorithm="direct"`, including preparation costs.
+and peak memory with `contraction="direct"`, including preparation costs.
 TileLang processes `block_e` incoming events concurrently, reduces their
 contributions inside the receiver-owned block, and uses the same prepared
 permutation and offsets as Triton.
@@ -193,6 +294,50 @@ and `(4, 64, 128)`. They are unmeasured, not numerical failures, and were not
 retried at L=3. See `screen-cases.jsonl`, `screen-result.jsonl` and compiler logs.
 This supports retaining direct TileLang for the measured workloads; it does not
 rule out a better receiver layout or compiler configuration.
+
+Both schedule classes also accept `weight_reduction="two_stage"` as an opt-in
+experiment for channelled shared weight outputs (`w`, a single `Rows.SINGLE`
+row). With more than one event block, the selected backend writes independent
+partial sums using direct or generated arithmetic. A PyTorch CUDA reduction sums
+those partials into the weight gradient. First and second derivatives continue
+to use the existing contraction identities. Other output slots retain their
+selected arithmetics, and a single event block uses ordinary execution.
+
+The temporary buffer contains `ceil(events / shared_events) * channels * paths`
+values and is released after the contraction; it is not saved for backward.
+Every partial component is written, so the scratch buffer needs no zero-fill.
+Measure its allocation and reduction cost as part of training.
+The default remains `weight_reduction="atomic"`; the two-stage option is not
+included in automatic candidate enumeration. It can be combined independently
+with receiver message reduction. When selected for an eligible shared weight output,
+its partial contraction uses direct arithmetic even if harmonic reuse was requested.
+
+The joint RTX 5090 pilot (2026-11-15, job 17510) passed 14 GPU checks, including
+first/second derivatives and whole-model energy, force, stress and parameter-gradient
+acceptance. The worst whole-model normalized error against the same-input float64
+PyTorch reference was approximately `9.1e-7`, with unchanged tolerances.
+For 1,000-atom NaCl, 128 channels and two layers, three paired process trials
+(5 excluded warmups, 20 timed training steps each) gave these medians in ms:
+
+| Backend | Maximum rank | Atomic | Two-stage |
+| --- | --- | ---: | ---: |
+| Triton | 2 | 46.06 | 46.19 |
+| Triton | 3 | 116.20 | 116.35 |
+| TileLang | 2 | 51.84 | 51.98 |
+| TileLang | 3 | 153.12 | 153.02 |
+
+There is no meaningful whole-model speedup in this pilot. The scratch buffer did
+not raise the measured model peak allocation: approximately 1525 MiB at L=2 and
+2609 MiB at L=3 for both modes and backends. Keep atomic reduction as the default.
+These results do not isolate atomic cost from partial-buffer traffic and the
+final reduction; the earlier shared-gradient timing share alone did not establish
+that atomic accumulation was the bottleneck.
+
+Source snapshots, submission script, acceptance logs and paired JSONL are under
+`/home/mjwen/playground/carnet_dev/261115-shared-weight-reduction-r2/`.
+`summary.jsonl` preserves individual trial medians and paired differences;
+`acceptance-errors.json` preserves reference errors. The earlier job 17509 used
+zero-filled scratch and is retained separately as an initial implementation run.
 
 Tune explicitly using `python -m natto.ops.tune --backend triton --out gpu-profile.json`
 (or `tilelang`), or wrap a representative workload in `tune_gpu("gpu-profile.json")`.

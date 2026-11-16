@@ -26,16 +26,24 @@ class TritonSchedule:
         block_f: Channels per tile: 16, 32 or 64.
         num_warps: Warps per program: 1, 2 or 4.
         shared_events: Events reduced per shared output row: 32, 64 or 128.
-        algorithm: ``default`` follows the operator strategy; ``direct`` or
-            ``harmonic`` overrides it where harmonic reuse is applicable.
-            ``receiver`` experimentally groups indexed g outputs; other outputs
-            use direct execution. Group preparation is included in the call.
+        weight_reduction: ``atomic`` or opt-in ``two_stage`` for shared,
+            channelled weight outputs. Two stages use direct or generated partial contractions
+            and a CUDA sum; a single event block retains ordinary execution.
+        contraction: ``default`` follows the operator strategy; ``direct``,
+            ``harmonic_first`` or ``generated`` selects contraction arithmetic.
+            Harmonic-ineligible slots and two-stage harmonic weight outputs
+            use direct arithmetic.
+        message_reduction: ``atomic`` or ``receiver_grouped`` for indexed g outputs.
+            Receiver grouping currently requires explicit ``direct`` arithmetic;
+            other output slots retain ordinary accumulation.
     """
 
     block_f: int = 32
     num_warps: int = 1
     shared_events: int = 64
-    algorithm: str = "default"
+    contraction: str = "default"
+    message_reduction: str = "atomic"
+    weight_reduction: str = "atomic"
 
     def __post_init__(self):
         _validate(
@@ -56,15 +64,19 @@ class TileLangSchedule:
         threads: Threads per block: 64 or 128; at least block_f so every reduced
             channel has a physical writer.
         shared_events: Events reduced per shared output row: 16, 32 or 64.
-        algorithm: ``default``, ``direct``, ``harmonic`` or ``receiver``, as in
-            TritonSchedule. Receiver groups use block_e incoming events per tile.
+        weight_reduction: ``atomic`` or ``two_stage``, as in TritonSchedule.
+        contraction: As in TritonSchedule.
+        message_reduction: As in TritonSchedule. Receiver groups use block_e
+            incoming events per tile.
     """
 
     block_e: int = 4
     block_f: int = 32
     threads: int = 128
     shared_events: int = 32
-    algorithm: str = "default"
+    contraction: str = "default"
+    message_reduction: str = "atomic"
+    weight_reduction: str = "atomic"
 
     def __post_init__(self):
         _validate(
@@ -108,7 +120,7 @@ class GPUProfile:
             ValueError: For an unsupported schema or invalid schedule.
         """
         data = json.loads(Path(path).read_text())
-        if data.get("schema") != 1:
+        if data.get("schema") != 2:
             raise ValueError("unsupported GPU profile schema")
         profile = cls()
         profile.environments = data["environments"]
@@ -127,7 +139,7 @@ class GPUProfile:
         """
         path = Path(path)
         data = dict(
-            schema=1,
+            schema=2,
             environments=self.environments,
             entries=[dict(key=k, schedule=asdict(s)) for k, s in self.entries.values()],
         )
@@ -243,18 +255,46 @@ def _prepare_harmonic():
     return _ACTIVE.get() is not None
 
 
-def _use_harmonic(schedule, op):
-    return schedule.algorithm == "harmonic" or (
-        schedule.algorithm == "default" and op.default_harmonic
+@dataclass(frozen=True)
+class _ResolvedExecution:
+    contraction: str
+    receiver: bool
+    two_stage: bool
+    harmonic_groups: object = None
+
+
+def _resolve_execution(schedule, op, out):
+    """Resolve slot eligibility once for both backends, without tensor operations.
+
+    Harmonic requests use direct arithmetic for ineligible slots and two-stage
+    weight outputs. Receiver grouping applies only to indexed g outputs; weight
+    reduction applies only to shared channelled w outputs spanning several tiles.
+    """
+    from natto.ops.fused import Rows
+
+    arithmetic = schedule.contraction
+    if arithmetic == "default":
+        arithmetic = "harmonic_first" if op.default_harmonic else "direct"
+    two_stage = (
+        schedule.weight_reduction == "two_stage"
+        and out == "w"
+        and op.slots[out].rows is Rows.SINGLE
+        and op.slots[out].channel
+        and op.slots[out].num_rows == 1
+        and op.num_events > schedule.shared_events
     )
-
-
-def _use_receiver(schedule, op, out):
-    return (
-        schedule.algorithm == "receiver"
+    receiver = (
+        schedule.message_reduction == "receiver_grouped"
         and out == "g"
         and isinstance(op.slots[out].rows, torch.Tensor)
     )
+    groups = None
+    if arithmetic == "harmonic_first":
+        groups = None if two_stage else op.harmonic_groups(out)
+        if groups is None:
+            arithmetic = "direct"
+
+    return _ResolvedExecution(arithmetic, receiver, two_stage, groups)
 
 
 def _receiver_groups(op):
@@ -349,6 +389,9 @@ def _kernel_revision():
         "gpu.py",
         "fused.py",
         "fused_plans.py",
+        "codegen.py",
+        "triton/generated.py",
+        "tilelang/generated.py",
         "triton/kernels.py",
         "triton/harmonic.py",
         "tilelang/kernels.py",
@@ -373,9 +416,18 @@ def _validate(schedule, choices):
         value = getattr(schedule, name)
         if type(value) is not int or value not in allowed:
             raise ValueError(f"{name} must be one of {allowed}")
-    algorithms = ("default", "direct", "harmonic", "receiver")
-    if schedule.algorithm not in algorithms:
-        raise ValueError(f"algorithm must be one of {algorithms}")
+    if schedule.weight_reduction not in ("atomic", "two_stage"):
+        raise ValueError("weight_reduction must be atomic or two_stage")
+    arithmetics = ("default", "direct", "harmonic_first", "generated")
+    if schedule.contraction not in arithmetics:
+        raise ValueError(f"contraction must be one of {arithmetics}")
+    if schedule.message_reduction not in ("atomic", "receiver_grouped"):
+        raise ValueError("message_reduction must be atomic or receiver_grouped")
+    if (
+        schedule.message_reduction == "receiver_grouped"
+        and schedule.contraction != "direct"
+    ):
+        raise ValueError("receiver reduction currently requires contraction='direct'")
 
 
 def _digest(value):
