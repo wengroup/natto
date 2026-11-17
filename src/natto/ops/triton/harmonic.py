@@ -9,7 +9,7 @@ def contract_kernel(
     Out, A, B, Y, rows_out, rows_a, rows_b, rows_y, pairs_a, pairs_b,
     harmonic_index, coef, output_start, num_comp, num_events, F,
     so_r, so_f, so_k, sa_r, sa_f, sa_k, sb_r, sb_f, sb_k, sy_r, sy_k,
-    ATOMIC: tl.constexpr, EVENTS: tl.constexpr, BLOCK: tl.constexpr,
+    ATOMIC: tl.constexpr, ATOMIC_ORDER: tl.constexpr, EVENTS: tl.constexpr, BLOCK: tl.constexpr,
     GROUPS: tl.constexpr, TERMS: tl.constexpr
 ):  # fmt: skip
     """Contract y once per group/event, then reuse it across channel lanes."""
@@ -39,6 +39,6 @@ def contract_kernel(
         if hi > lo:
             target = Out + r_out * so_r + f * so_f + o * so_k
             if ATOMIC:
-                tl.atomic_add(target, acc, mask=f < F)
+                tl.atomic_add(target, acc, mask=f < F, sem=ATOMIC_ORDER)
             else:
                 tl.store(target, acc, mask=f < F)

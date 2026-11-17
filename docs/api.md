@@ -475,3 +475,28 @@ under a relevant execution policy, including one captured for backward. Use
 `so2` without that policy, or choose `fused` for calibrated execution.
 Scalar-only frame paths delegate to ordinary fused contractions and retain their
 normal execution-policy support.
+
+
+### Experimental Triton atomic ordering
+
+TritonSchedule(atomic_order="relaxed") explicitly selects relaxed accumulation
+for direct, generated and harmonic-first contractions. The default remains
+atomic_order="acq_rel". Atomicity and GPU scope are unchanged.
+
+These kernels accumulate into initialized output buffers without using atomic
+results as synchronization signals. Consumers run after the contraction through
+ordinary stream dependencies. Relaxed ordering does not remove the requirement
+for correct stream synchronization. This experiment requires derivative and
+whole-model validation; no automatic candidate search or default change is made.
+
+
+### Experimental TileLang edge-weight layout
+
+Use `gpu_execution(tilelang=TileLangSchedule(weight_layout="channel_contiguous"))`
+to store per-edge weight outputs with adjacent channels in memory. Their logical
+shape remains `(events, channels, paths)`; allocation uses physical
+`(events, paths, channels)` storage without a transpose copy. This applies to
+direct, generated and harmonic-first arithmetic, including derivative contractions.
+Shared weights and other output slots keep their ordinary layout. The default is
+unchanged, and automatic calibration does not enumerate this experimental choice.
+Measure the whole workload as later consumers can also be affected by the stride.

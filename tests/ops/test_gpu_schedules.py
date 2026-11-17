@@ -222,3 +222,35 @@ def test_independent_reductions_and_arithmetic(schedule_type):
         "w",
     )
     assert harmonic.contraction == "direct" and harmonic.two_stage
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("contraction", ["direct", "harmonic_first", "generated"])
+@pytest.mark.parametrize("shared_y", [False, True])
+def test_relaxed_atomic_derivatives(contraction, shared_y):
+    """Relaxed accumulation preserves every output slot and two derivatives."""
+    pytest.importorskip("triton")
+    from .test_gpu_contraction import _check_contraction_slots
+
+    with gpu_execution(
+        triton=TritonSchedule(contraction=contraction, atomic_order="relaxed")
+    ):
+        _check_contraction_slots(torch.float32, shared_y, "triton", True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("contraction", ["direct", "harmonic_first", "generated"])
+@pytest.mark.parametrize("shared_y", [False, True])
+def test_channel_contiguous_weight_derivatives(contraction, shared_y):
+    """Per-edge weight layout preserves all slots and higher derivatives."""
+    pytest.importorskip("tilelang")
+    from .test_gpu_contraction import _check_contraction_slots
+
+    with gpu_execution(
+        tilelang=TileLangSchedule(
+            contraction=contraction, weight_layout="channel_contiguous"
+        )
+    ):
+        _check_contraction_slots(
+            torch.float32, shared_y, "tilelang", True, weight_rows=Rows.IDENTITY
+        )

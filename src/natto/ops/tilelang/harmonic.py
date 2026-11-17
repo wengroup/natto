@@ -20,6 +20,7 @@ def kernel(
     block_e,
     block_f,
     threads,
+    channel_contiguous=False,
 ):
     """Form a harmonic tile before evaluating its channel-dependent products."""
     events = T.dynamic("events")
@@ -30,6 +31,11 @@ def kernel(
     a_strides = tuple(T.dynamic(f"a_stride_{i}", "int64") for i in range(3))
     b_strides = tuple(T.dynamic(f"b_stride_{i}", "int64") for i in range(3))
     y_strides = tuple(T.dynamic(f"y_stride_{i}", "int64") for i in range(3))
+    o_strides = (
+        (o_dims[0] * o_dims[1], 1, o_dims[0])
+        if channel_contiguous
+        else (o_dims[0] * o_dims[1], o_dims[1], 1)
+    )
     width = o_dims[1]
 
     @T.prim_func
@@ -42,7 +48,7 @@ def kernel(
         HarmonicIndex: T.Tensor((terms, groups), "int64"),
         Coef: T.Tensor((terms, groups), dtype),
         OutputStart: T.Tensor((width + 1,), "int64"),
-        Out: T.Tensor(o_shape, dtype),
+        Out: T.StridedTensor(o_shape, o_strides, dtype),
     ):
         with T.Kernel(
             T.ceildiv(events, block_e),

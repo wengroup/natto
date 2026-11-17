@@ -27,7 +27,7 @@ def _contract_kernel(
     Out, A, B, C, rows_out, rows_a, rows_b, rows_c, idx_a, idx_b, idx_c, coef,
     start, permutation, offsets, num_comp, num_events, F,
     so_r, so_f, so_k, sa_r, sa_f, sa_k, sb_r, sb_f, sb_k, sc_r, sc_f, sc_k,
-    OUT_CHANNEL: tl.constexpr, ATOMIC: tl.constexpr, EVENTS: tl.constexpr,
+    OUT_CHANNEL: tl.constexpr, ATOMIC: tl.constexpr, ATOMIC_ORDER: tl.constexpr, EVENTS: tl.constexpr,
     BLOCK: tl.constexpr, GROUPED: tl.constexpr, PARTIAL: tl.constexpr,
 ):  # fmt: skip
     """Out[r_out, f, o] (+)= sum_events sum_n k A[r_a, f, ia] B[r_b, f, ib] C[r_c, f, ic]
@@ -74,13 +74,13 @@ def _contract_kernel(
             if OUT_CHANNEL:
                 target = Out + r_out * so_r + f * so_f + o * so_k
                 if ATOMIC:
-                    tl.atomic_add(target, acc, mask=f < F)
+                    tl.atomic_add(target, acc, mask=f < F, sem=ATOMIC_ORDER)
                 else:
                     tl.store(target, acc, mask=f < F)
             else:
                 target = Out + r_out * so_r + o * so_k
                 if ATOMIC:
-                    tl.atomic_add(target, tl.sum(acc))
+                    tl.atomic_add(target, tl.sum(acc), sem=ATOMIC_ORDER)
                 else:
                     tl.store(target, tl.sum(acc))
 
@@ -169,6 +169,7 @@ def contract(
             *_strides(slots[inputs[0]], a),
             *_strides(slots[inputs[1]], b),
             *_strides(slots[inputs[2]], c),
+            ATOMIC_ORDER=schedule.atomic_order,
             OUT_CHANNEL=slots[out].channel,
             ATOMIC=not two_stage and out_rows is not Rows.IDENTITY,
             PARTIAL=two_stage,
@@ -188,6 +189,7 @@ def contract(
             *_strides(slots[out], target),
             *_strides(slots[inputs[0]], a), *_strides(slots[inputs[1]], b),
             *_strides(slots[inputs[2]], c),
+            ATOMIC_ORDER=schedule.atomic_order,
             OUT_CHANNEL=slots[out].channel,
             ATOMIC=not grouped and not two_stage and out_rows is not Rows.IDENTITY,
             GROUPED=grouped, PARTIAL=two_stage,
@@ -216,6 +218,7 @@ def _launch_harmonic(op, out, tensors, result, rows, groups, schedule):
         op.num_events, channels, *_strides(slots[out], result),
         *_strides(slots[inputs[0]], a), *_strides(slots[inputs[1]], b),
         y.stride(0), y.stride(1), ATOMIC=slots[out].rows is not Rows.IDENTITY,
+        ATOMIC_ORDER=schedule.atomic_order,
         EVENTS=block, BLOCK=schedule.block_f, GROUPS=groups.pairs.shape[1],
         TERMS=groups.max_terms, num_warps=schedule.num_warps
     )  # fmt: skip

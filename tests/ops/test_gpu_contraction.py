@@ -42,7 +42,9 @@ def test_contraction_slots(dtype, shared_y, backend, harmonic, generated):
         _check_contraction_slots(dtype, shared_y, backend, harmonic)
 
 
-def _check_contraction_slots(dtype, shared_y, backend, harmonic):
+def _check_contraction_slots(
+    dtype, shared_y, backend, harmonic, *, weight_rows=Rows.SINGLE
+):
     """Check values and two derivatives under the caller's execution policy."""
     events, channels = 35, 33
     table = TermTable(
@@ -59,7 +61,7 @@ def _check_contraction_slots(dtype, shared_y, backend, harmonic):
     slots = dict(
         g=Slot(Rows.IDENTITY, events),
         x=Slot(torch.arange(events, device="cuda") % 3, 4),
-        w=Slot(Rows.SINGLE, 1),
+        w=Slot(weight_rows, 1 if weight_rows is Rows.SINGLE else events),
         y=Slot(
             Rows.SINGLE if shared_y else Rows.IDENTITY,
             1 if shared_y else events,

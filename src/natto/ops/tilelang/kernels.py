@@ -49,7 +49,18 @@ def contract(
     schedule = schedule or _selected_schedule("tilelang", op, out, tensors)
     execution = _resolve_execution(schedule, op, out)
     two_stage = execution.two_stage
-    result = like.new_empty(shape) if two_stage else like.new_zeros(shape)
+    channel_contiguous = (
+        schedule.weight_layout == "channel_contiguous"
+        and out == "w"
+        and slots[out].rows is Rows.IDENTITY
+        and slots[out].channel
+    )
+    if channel_contiguous:
+        # Allocate the physical (event, path, channel) buffer directly. The view
+        # retains the logical shape without a transpose copy, including in AD.
+        result = like.new_zeros((shape[0], shape[2], shape[1])).transpose(1, 2)
+    else:
+        result = like.new_empty(shape) if two_stage else like.new_zeros(shape)
 
     def rows(s):
         mapping = slots[s].rows
@@ -67,7 +78,17 @@ def contract(
     target = result if slots[out].channel else result.unsqueeze(1)
     groups = execution.harmonic_groups
     if groups is not None:
-        _launch_harmonic(op, out, values, maps, target, groups, channels, schedule)
+        _launch_harmonic(
+            op,
+            out,
+            values,
+            maps,
+            target,
+            groups,
+            channels,
+            schedule,
+            channel_contiguous,
+        )
 
         return result
     if execution.receiver:
@@ -107,6 +128,7 @@ def contract(
         schedule.block_f,
         schedule.threads,
         two_stage,
+        channel_contiguous,
     )
     # Both arithmetic variants share one buffer interface. Generated arithmetic
     # ignores Index/Start; these are existing table views, with no new packing.
@@ -125,7 +147,9 @@ def contract(
     return result
 
 
-def _launch_harmonic(op, out, values, maps, target, groups, channels, schedule):
+def _launch_harmonic(
+    op, out, values, maps, target, groups, channels, schedule, channel_contiguous
+):
     """Launch harmonic tiles without preparing direct-only metadata."""
     from natto.ops.tilelang.harmonic import kernel as harmonic_kernel
 
@@ -145,6 +169,7 @@ def _launch_harmonic(op, out, values, maps, target, groups, channels, schedule):
         schedule.shared_events if shared else schedule.block_e,
         schedule.block_f,
         schedule.threads,
+        channel_contiguous,
     )
     execute(
         *values,
@@ -233,6 +258,7 @@ def _build_kernel(
     block_f,
     threads,
     partial,
+    channel_contiguous=False,
     arithmetic=_direct_arithmetic,
 ):
     """Specialize only model dimensions and schedule, never graph sizes/strides."""
@@ -244,6 +270,11 @@ def _build_kernel(
     a_strides = tuple(T.dynamic(f"a_stride_{i}", "int64") for i in range(3))
     b_strides = tuple(T.dynamic(f"b_stride_{i}", "int64") for i in range(3))
     c_strides = tuple(T.dynamic(f"c_stride_{i}", "int64") for i in range(3))
+    o_strides = (
+        (o_dims[0] * o_dims[1], 1, o_dims[0])
+        if channel_contiguous
+        else (o_dims[0] * o_dims[1], o_dims[1], 1)
+    )
     width = o_dims[1]
 
     @T.prim_func
@@ -255,7 +286,7 @@ def _build_kernel(
         Index: T.Tensor((3, terms), "int64"),
         Coef: T.Tensor((terms,), dtype),
         Start: T.Tensor((width + 1,), "int64"),
-        Out: T.Tensor(o_shape, dtype),
+        Out: T.StridedTensor(o_shape, o_strides, dtype),
     ):
         with T.Kernel(
             T.ceildiv(events, block_e),

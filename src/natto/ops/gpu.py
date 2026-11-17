@@ -23,6 +23,8 @@ class TritonSchedule:
     """Supported Triton launch settings, independent of model parameters.
 
     Args:
+        atomic_order: "acq_rel" (unchanged default) or experimental "relaxed".
+            Controls accumulation ordering; GPU scope and atomicity are unchanged.
         block_f: Channels per tile: 16, 32 or 64.
         num_warps: Warps per program: 1, 2 or 4.
         shared_events: Events reduced per shared output row: 32, 64 or 128.
@@ -38,6 +40,7 @@ class TritonSchedule:
             other output slots retain ordinary accumulation.
     """
 
+    atomic_order: str = "acq_rel"
     block_f: int = 32
     num_warps: int = 1
     shared_events: int = 64
@@ -52,6 +55,8 @@ class TritonSchedule:
                 block_f=(16, 32, 64), num_warps=(1, 2, 4), shared_events=(32, 64, 128)
             ),
         )
+        if self.atomic_order not in ("acq_rel", "relaxed"):
+            raise ValueError("atomic_order must be acq_rel or relaxed")
 
 
 @dataclass(frozen=True)
@@ -68,6 +73,9 @@ class TileLangSchedule:
         contraction: As in TritonSchedule.
         message_reduction: As in TritonSchedule. Receiver groups use block_e
             incoming events per tile.
+        weight_layout: ``default`` or experimental ``channel_contiguous`` storage
+            for channelled, per-event weight outputs. Logical shapes are unchanged;
+            shared weights and other output slots retain their ordinary layout.
     """
 
     block_e: int = 4
@@ -77,6 +85,7 @@ class TileLangSchedule:
     contraction: str = "default"
     message_reduction: str = "atomic"
     weight_reduction: str = "atomic"
+    weight_layout: str = "default"
 
     def __post_init__(self):
         _validate(
@@ -88,6 +97,8 @@ class TileLangSchedule:
                 shared_events=(16, 32, 64),
             ),
         )
+        if self.weight_layout not in ("default", "channel_contiguous"):
+            raise ValueError("weight_layout must be default or channel_contiguous")
         if self.threads < self.block_f:
             raise ValueError("threads must cover every reduced channel")
 

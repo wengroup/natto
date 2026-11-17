@@ -37,7 +37,7 @@ _PREFIX = '''@triton.jit
 def _contract_kernel(
     Out, A, B, C, rows_out, rows_a, rows_b, rows_c, coef, num_events, F,
     so_r, so_f, so_k, sa_r, sa_f, sa_k, sb_r, sb_f, sb_k, sc_r, sc_f, sc_k,
-    OUT_CHANNEL: tl.constexpr, ATOMIC: tl.constexpr, EVENTS: tl.constexpr,
+    OUT_CHANNEL: tl.constexpr, ATOMIC: tl.constexpr, ATOMIC_ORDER: tl.constexpr, EVENTS: tl.constexpr,
     BLOCK: tl.constexpr, PARTIAL: tl.constexpr,
 ):  # fmt: skip
     """Out[r_out, f, o] (+)= sum_events sum_n k A[r_a, f, ia] B[r_b, f, ib] C[r_c, f, ic]
@@ -69,13 +69,13 @@ _OUTPUT = """    acc = tl.zeros([BLOCK], dtype=Out.dtype.element_ty)
     if OUT_CHANNEL:
         target = Out + r_out * so_r + f * so_f + {output} * so_k
         if ATOMIC:
-            tl.atomic_add(target, acc, mask=f < F)
+            tl.atomic_add(target, acc, mask=f < F, sem=ATOMIC_ORDER)
         else:
             tl.store(target, acc, mask=f < F)
     else:
         target = Out + r_out * so_r + {output} * so_k
         if ATOMIC:
-            tl.atomic_add(target, tl.sum(acc))
+            tl.atomic_add(target, tl.sum(acc), sem=ATOMIC_ORDER)
         else:
             tl.store(target, tl.sum(acc))
 """
