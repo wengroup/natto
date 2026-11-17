@@ -28,6 +28,10 @@ class TritonSchedule:
         block_f: Channels per tile: 16, 32 or 64.
         num_warps: Warps per program: 1, 2 or 4.
         shared_events: Events reduced per shared output row: 32, 64 or 128.
+        shared_output_partition: ``serial`` (default) or ``component`` to give
+            each shared channelled weight-output component its own program.
+            Requires explicit direct or generated arithmetic; other slots are
+            unchanged. Composes with atomic or two-stage weight reduction.
         weight_reduction: ``atomic`` or opt-in ``two_stage`` for shared,
             channelled weight outputs. Two stages use direct or generated partial contractions
             and a CUDA sum; a single event block retains ordinary execution.
@@ -44,6 +48,7 @@ class TritonSchedule:
     block_f: int = 32
     num_warps: int = 1
     shared_events: int = 64
+    shared_output_partition: str = "serial"
     contraction: str = "default"
     message_reduction: str = "atomic"
     weight_reduction: str = "atomic"
@@ -57,6 +62,15 @@ class TritonSchedule:
         )
         if self.atomic_order not in ("acq_rel", "relaxed"):
             raise ValueError("atomic_order must be acq_rel or relaxed")
+        if self.shared_output_partition not in ("serial", "component"):
+            raise ValueError("shared_output_partition must be serial or component")
+        if self.shared_output_partition == "component" and self.contraction not in (
+            "direct",
+            "generated",
+        ):
+            raise ValueError(
+                "component partition requires direct or generated contraction"
+            )
 
 
 @dataclass(frozen=True)

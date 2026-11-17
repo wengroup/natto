@@ -28,7 +28,7 @@ def _contract_kernel(
     start, permutation, offsets, num_comp, num_events, F,
     so_r, so_f, so_k, sa_r, sa_f, sa_k, sb_r, sb_f, sb_k, sc_r, sc_f, sc_k,
     OUT_CHANNEL: tl.constexpr, ATOMIC: tl.constexpr, ATOMIC_ORDER: tl.constexpr, EVENTS: tl.constexpr,
-    BLOCK: tl.constexpr, GROUPED: tl.constexpr, PARTIAL: tl.constexpr,
+    BLOCK: tl.constexpr, GROUPED: tl.constexpr, PARTIAL: tl.constexpr, SPLIT_OUTPUT: tl.constexpr,
 ):  # fmt: skip
     """Out[r_out, f, o] (+)= sum_events sum_n k A[r_a, f, ia] B[r_b, f, ib] C[r_c, f, ic]
     over the terms n of component o; without OUT_CHANNEL, summed over f too."""
@@ -49,7 +49,9 @@ def _contract_kernel(
     else:
         f = tl.arange(0, BLOCK)
         f_blocks = tl.cdiv(F, BLOCK)
-    for o in range(num_comp):
+    first = tl.program_id(2) if SPLIT_OUTPUT else 0
+    stop = first + 1 if SPLIT_OUTPUT else num_comp
+    for o in range(first, stop):
         lo = tl.load(start + o)
         hi = tl.load(start + o + 1)
         acc = tl.zeros([BLOCK], dtype=Out.dtype.element_ty)
@@ -140,7 +142,13 @@ def contract(
     if grouped:
         permutation, offsets = _receiver_groups(op)
     programs = slots[out].num_rows if grouped else triton.cdiv(op.num_events, block)
-    grid = (programs, channel_blocks)
+    split_output = (
+        schedule.shared_output_partition == "component"
+        and out == "w"
+        and out_rows is Rows.SINGLE
+        and slots[out].channel
+    )
+    grid = (programs, channel_blocks, output_width if split_output else 1)
     target = like.new_empty((programs, *shape[1:])) if two_stage else result
     a, b, c = (tensors[s] for s in inputs)
     if execution.contraction == "generated":
@@ -153,7 +161,7 @@ def contract(
             tuple("qabc".index(INDEX[s]) for s in inputs),
             output_width,
         )
-        kernel(plan)[grid](
+        kernel(plan, split_output)[grid](
             target,
             a,
             b,
@@ -192,7 +200,7 @@ def contract(
             ATOMIC_ORDER=schedule.atomic_order,
             OUT_CHANNEL=slots[out].channel,
             ATOMIC=not grouped and not two_stage and out_rows is not Rows.IDENTITY,
-            GROUPED=grouped, PARTIAL=two_stage,
+            GROUPED=grouped, PARTIAL=two_stage, SPLIT_OUTPUT=split_output,
             EVENTS=block, BLOCK=schedule.block_f, num_warps=schedule.num_warps,
         )  # fmt: skip
     if two_stage:

@@ -490,6 +490,23 @@ for correct stream synchronization. This experiment requires derivative and
 whole-model validation; no automatic candidate search or default change is made.
 
 
+### Experimental Triton shared-weight output partition
+
+Set `TritonSchedule(contraction="generated", shared_output_partition="component")`
+to assign each shared, channelled weight-output component to a separate program.
+Explicit `contraction="direct"` is also supported. The default `"serial"` keeps
+all output components in each event/channel program. Other output slots and
+TileLang execution are unchanged. Harmonic-first arithmetic is not supported
+with this option and is rejected explicitly.
+
+The partition composes with `weight_reduction="atomic"` or `"two_stage"`.
+The two-stage scratch shape is unchanged; each program owns one component of
+its event-block partial row, including zero-valued unused components. Event and
+channel tiles still use `shared_events` and `block_f`. Saved profiles preserve
+this option; automatic calibration does not add it to the candidate search.
+Evaluate complete training time and peak memory before selecting the option.
+
+
 ### Experimental TileLang edge-weight layout
 
 Use `gpu_execution(tilelang=TileLangSchedule(weight_layout="channel_contiguous"))`

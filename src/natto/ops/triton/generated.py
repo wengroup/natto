@@ -1,6 +1,7 @@
 """Generated factored Triton contractions using ordinary event/channel schedules."""
 
 from functools import lru_cache
+from textwrap import indent
 
 import triton
 import triton.language as tl
@@ -9,7 +10,7 @@ from natto.ops.codegen import compile_source, emit
 
 
 @lru_cache(maxsize=128)
-def kernel(plan):
+def kernel(plan, split_output=False):
     parts = [_PREFIX]
     for output, groups in enumerate(plan):
 
@@ -24,7 +25,10 @@ def kernel(plan):
             "            " + line
             for line in emit(groups, load, lambda n: f"tl.load(coef + {n})")
         )
-        parts.append(_OUTPUT.format(arithmetic=arithmetic, output=output))
+        source = _OUTPUT.format(arithmetic=arithmetic, output=output)
+        if split_output:
+            source = f"    if tl.program_id(2) == {output}:\n" + indent(source, "    ")
+        parts.append(source)
 
     return compile_source(
         "".join(parts),

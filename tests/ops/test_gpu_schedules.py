@@ -33,7 +33,12 @@ def test_profile_roundtrip_and_fallback(tmp_path, monkeypatch):
     op, values = workload(31)
     profile = GPUProfile()
     key = gpu._workload_key("triton", op, "g", values)
-    schedule = TritonSchedule(block_f=64, num_warps=2)
+    schedule = TritonSchedule(
+        block_f=64,
+        num_warps=2,
+        contraction="generated",
+        shared_output_partition="component",
+    )
     profile.entries[gpu._digest(key)] = (key, schedule)
     path = tmp_path / "profile.json"
     profile.save(path)
@@ -254,3 +259,23 @@ def test_channel_contiguous_weight_derivatives(contraction, shared_y):
         _check_contraction_slots(
             torch.float32, shared_y, "tilelang", True, weight_rows=Rows.IDENTITY
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("contraction", ["direct", "generated"])
+@pytest.mark.parametrize("reduction", ["atomic", "two_stage"])
+def test_component_partition_derivatives(contraction, reduction):
+    """Component ownership preserves partial tiles, unused outputs and two VJPs."""
+    pytest.importorskip("triton")
+    from .test_gpu_contraction import _check_contraction_slots
+
+    with gpu_execution(
+        triton=TritonSchedule(
+            contraction=contraction,
+            shared_output_partition="component",
+            shared_events=32,
+            weight_reduction=reduction,
+            atomic_order="relaxed",
+        )
+    ):
+        _check_contraction_slots(torch.float32, False, "triton", False)
