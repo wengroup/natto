@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from natto.ops import AtomTP, EdgeTP, Harmonics, MessageTP
+from natto.ops import AtomTP, EdgeTP, Harmonics, MessageTP, WeightRows
 
 from .helpers import check, check_gpu_precision, close, random_features
 from .test_product import paths
@@ -51,6 +51,40 @@ def test_fused(S, S_w, parity):
         return f
 
     check(run(ref), run(new), (x, v, W))
+
+
+def test_fused_rejects_short_weight_rows():
+    tp, paths = message("fused", 0, 0, False, backend="torch")
+    x = torch.ones(2, 1, 1, 1)
+    with pytest.raises(ValueError):
+        tp(
+            x,
+            torch.ones(2, 1),
+            torch.ones(1, 1, paths, 1),
+            SENDER[:2],
+            RECEIVER[:2],
+            2,
+            weight_rows=torch.zeros(1, dtype=torch.long),
+        )
+
+
+@pytest.mark.parametrize("strategy", ["dense", "fused"])
+@pytest.mark.parametrize("bad", [-1, 2])
+def test_weight_row_bounds(strategy, bad):
+    tp, paths = message(strategy, 0, 0, False)
+    x = torch.ones(2, 1, 1, 1)
+    w = torch.tensor([2.0, 3.0]).reshape(2, 1, paths, 1)
+    edges = torch.arange(2)
+    args = (x, torch.ones(2, 1), w, edges, edges, 2)
+    rows = torch.tensor([1, 0])
+    prepared = WeightRows(rows, len(w))
+    expected = tp(*args, weight_rows=rows)
+    rows[0] = bad
+    with pytest.raises(ValueError):
+        tp(*args, weight_rows=rows)
+    with pytest.raises(ValueError):
+        WeightRows(rows, len(w))
+    torch.testing.assert_close(tp(*args, weight_rows=prepared), expected)
 
 
 def test_fused_no_edges():

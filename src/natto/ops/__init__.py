@@ -26,7 +26,7 @@ from natto.ops.buffers import (
 from natto.ops.frame import CompactRotation, edge_frame
 from natto.ops.gpu import GPUProfile, TileLangSchedule, TritonSchedule, gpu_execution
 from natto.ops.harmonics import Harmonics
-from natto.ops.message import MESSAGE_STRATEGIES, MessageTP
+from natto.ops.message import MESSAGE_STRATEGIES, MessageTP, WeightRows
 from natto.ops.product import AtomTP, EdgeTP
 from natto.ops.strategies import ATOM_STRATEGIES, EDGE_STRATEGIES, GENERAL_STRATEGY
 from natto.ops.tuning import tune_gpu
@@ -48,6 +48,7 @@ __all__ = [
     "ExactBuffers",
     "Harmonics",
     "MessageTP",
+    "WeightRows",
     "coupling",
     "edge_frame",
     "harmonic",

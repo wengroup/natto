@@ -15,6 +15,11 @@ contractions of the same kind: the feature gradient adds onto senders, the weigh
 and edge-input gradients stay per edge.
 """
 
+from __future__ import annotations
+
+from copy import copy
+
+import torch
 from torch import Tensor, nn
 
 from natto.ops.frame_fused import FusedFrame
@@ -77,21 +82,41 @@ class MessageTP(nn.Module):
         sender: Tensor,
         receiver: Tensor,
         num_receivers: int,
+        *,
+        weight_rows: Tensor | WeightRows | None = None,
     ) -> Tensor:
         """
         Args:
             x: Atom features, shape (Na, S, F, (L1 + 1)^2).
             y: Edge inputs, shape (E, (L2 + 1)^2).
-            W: Path weights, shape (E, S or 1, P, F).
+            W: Path weights, shape (R, S or 1, P, F). R equals E when
+                weight_rows is omitted.
             sender: Sender atom of each edge, shape (E,).
             receiver: Receiver atom of each edge, shape (E,).
             num_receivers: Number of receiver atoms.
+            weight_rows: Optional (E,) indices in [0, R), or a reusable WeightRows.
 
         Returns:
             Shape (num_receivers, S', F, sum(2 l3 + 1)), with S' = 2 under
             ``parity``.
         """
         plan = self.edge.plan
+        if weight_rows is not None:
+            if isinstance(weight_rows, WeightRows):
+                if weight_rows._num_rows != len(W):
+                    raise ValueError("weight row count differs from the prepared map")
+                weight_rows = weight_rows._indices
+            else:
+                _check_weight_rows(weight_rows, len(W))
+            if weight_rows.shape != (sender.numel(),) or weight_rows.device != W.device:
+                raise ValueError(
+                    "expected one weight index per edge on the weight device"
+                )
+            if isinstance(plan, FusedEdge):
+                return plan.message(
+                    x, y, W, sender, receiver, num_receivers, weight_rows=weight_rows
+                )
+            W = W.index_select(0, weight_rows)
         if isinstance(plan, (FusedEdge, FusedFrame)):
             return plan.message(x, y, W, sender, receiver, num_receivers)
         m = self.edge(x[sender], y, W)
@@ -112,3 +137,40 @@ class MessageTP(nn.Module):
             Shape (..., S', F, sum(2 l3 + 1)).
         """
         return self.edge(x, y, W)
+
+
+class WeightRows:
+    """Reusable, bounds-checked row indices for MessageTP.
+
+    Args:
+        indices: One integer weight row per edge, in directed edge order.
+        num_rows: Number of rows in the weight tensor.
+
+    The map owns a copy so changes to the input cannot invalidate the check.
+    Prepare it once when the graph changes and reuse it across layers.
+    """
+
+    def __init__(self, indices: Tensor, num_rows: int):
+        self._indices = indices.clone()
+        _check_weight_rows(self._indices, num_rows)
+        self._num_rows = num_rows
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+    def to(self, device: torch.device | str) -> WeightRows:
+        """Return a map on the requested message-passing device."""
+        if self._indices.device == torch.device(device):
+            return self
+
+        moved = copy(self)
+        moved._indices = self._indices.to(device)
+
+        return moved
+
+
+def _check_weight_rows(indices: Tensor, num_rows: int) -> None:
+    if indices.ndim != 1 or indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("expected a one-dimensional integer weight row map")
+    if num_rows < 0 or not ((indices >= 0) & (indices < num_rows)).all():
+        raise ValueError("weight row index outside the weight tensor")

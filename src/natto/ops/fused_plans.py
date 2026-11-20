@@ -99,16 +99,20 @@ class FusedEdge(nn.Module):
         sender: Tensor,
         receiver: Tensor,
         num_receivers: int,
+        *,
+        weight_rows: Tensor | None = None,
     ) -> Tensor:
         """The TP of each edge with its sender's features, summed onto receivers.
 
         Args:
             x: Atom features, shape (Na, S, F, (L1 + 1)^2).
             y: Edge inputs, shape (E, (L2 + 1)^2).
-            W: Path weights, shape (E, S or 1, P, F).
+            W: Path weights, shape (R, S or 1, P, F). R equals E when
+                weight_rows is omitted.
             sender: Sender atom of each edge, shape (E,).
             receiver: Receiver atom of each edge, shape (E,).
             num_receivers: Number of receiver atoms.
+            weight_rows: Optional (E,) index into the first axis of W.
 
         Returns:
             Shape (num_receivers, S', F, sum(2 l3 + 1)).
@@ -117,7 +121,7 @@ class FusedEdge(nn.Module):
         slots: dict[SlotName, Slot] = dict(
             g=Slot(receiver, num_receivers),
             x=Slot(sender, x.shape[0]),
-            w=Slot(Rows.IDENTITY, num_events),
+            w=Slot(Rows.IDENTITY if weight_rows is None else weight_rows, len(W)),
             y=Slot(Rows.IDENTITY, num_events, channel=False),
         )
 
