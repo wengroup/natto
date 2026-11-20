@@ -262,6 +262,19 @@ def test_channel_contiguous_weight_derivatives(contraction, shared_y):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_grouped_receiver_derivatives():
+    """A partial final component group preserves the message and its derivatives."""
+    pytest.importorskip("tilelang")
+    from .test_gpu_contraction import _check_contraction_slots
+
+    schedule = TileLangSchedule(contraction="generated", receiver_output_group=2)
+    with gpu_execution(tilelang=schedule):
+        _check_contraction_slots(
+            torch.float32, False, "tilelang", True, indexed_output=True
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("contraction", ["direct", "generated"])
 @pytest.mark.parametrize("reduction", ["atomic", "two_stage"])
 def test_component_partition_derivatives(contraction, reduction):

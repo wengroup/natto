@@ -112,7 +112,10 @@ def contract(
             tuple("qabc".index(INDEX[s]) for s in inputs),
             shape[-1],
         )
-        factory = generated_kernel(plan)
+        group = 1
+        if out == "g" and isinstance(slots[out].rows, torch.Tensor):
+            group = min(schedule.receiver_output_group, shape[-1])
+        factory = generated_kernel(plan, group)
     kernel = factory(
         tuple(values[0].shape[1:]),
         tuple(values[1].shape[1:]),
@@ -260,6 +263,7 @@ def _build_kernel(
     partial,
     channel_contiguous=False,
     arithmetic=_direct_arithmetic,
+    group=1,
 ):
     """Specialize only model dimensions and schedule, never graph sizes/strides."""
     events = T.dynamic("events")
@@ -291,9 +295,9 @@ def _build_kernel(
         with T.Kernel(
             T.ceildiv(events, block_e),
             T.ceildiv(channels, block_f),
-            width,
+            T.ceildiv(width, group),
             threads=threads,
-        ) as (be, bf, o):
+        ) as (be, bf, output_tile):
             acc = T.alloc_fragment((block_e, block_f), dtype)
             by_channel = T.alloc_fragment((block_f,), dtype)
             by_event = T.alloc_fragment((block_e,), dtype)
@@ -304,57 +308,64 @@ def _build_kernel(
             reduced_events = T.alloc_shared((block_e,), dtype)
             scalar = T.alloc_shared((1,), dtype)
             tx = T.get_thread_binding()
-            T.clear(acc)
-            arithmetic(
-                A,
-                B,
-                C,
-                RowsMap,
-                Index,
-                Coef,
-                Start,
-                acc,
-                be,
-                bf,
-                o,
-                events,
-                channels,
-                block_e,
-                block_f,
-            )
-            if shared:
-                T.reduce_sum(acc, by_channel, dim=0)
-                if out_channel:
-                    T.copy(by_channel, reduced)
-                    T.sync_threads()
-                    if tx < block_f and bf * block_f + tx < channels:
-                        if partial:
-                            Out[be, bf * block_f + tx, o] = reduced[tx]
+            for lane in T.serial(group):
+                o = output_tile * group + lane
+                if o < width:
+                    T.clear(acc)
+                    arithmetic(
+                        A,
+                        B,
+                        C,
+                        RowsMap,
+                        Index,
+                        Coef,
+                        Start,
+                        acc,
+                        be,
+                        bf,
+                        o,
+                        events,
+                        channels,
+                        block_e,
+                        block_f,
+                    )
+                    if shared:
+                        T.reduce_sum(acc, by_channel, dim=0)
+                        if out_channel:
+                            T.copy(by_channel, reduced)
+                            T.sync_threads()
+                            if tx < block_f and bf * block_f + tx < channels:
+                                if partial:
+                                    Out[be, bf * block_f + tx, o] = reduced[tx]
+                                else:
+                                    T.atomic_add(
+                                        Out[0, bf * block_f + tx, o], reduced[tx]
+                                    )
                         else:
-                            T.atomic_add(Out[0, bf * block_f + tx, o], reduced[tx])
-                else:
-                    T.reduce_sum(by_channel, total, dim=0)
-                    T.copy(total, scalar)
-                    T.sync_threads()
-                    if tx == 0:
-                        T.atomic_add(Out[0, 0, o], scalar[0])
-            elif out_channel:
-                for i, j in T.Parallel(block_e, block_f):
-                    e = be * block_e + i
-                    f = bf * block_f + j
-                    if e < events and f < channels:
-                        if atomic:
-                            T.atomic_add(Out[RowsMap[0, e], f, o], acc[i, j])
-                        else:
-                            Out[RowsMap[0, e], f, o] = acc[i, j]
-            else:
-                T.reduce_sum(acc, by_event, dim=1)
-                T.copy(by_event, reduced_events)
-                T.sync_threads()
-                if tx < block_e:
-                    e = be * block_e + tx
-                    if e < events:
-                        T.atomic_add(Out[RowsMap[0, e], 0, o], reduced_events[tx])
+                            T.reduce_sum(by_channel, total, dim=0)
+                            T.copy(total, scalar)
+                            T.sync_threads()
+                            if tx == 0:
+                                T.atomic_add(Out[0, 0, o], scalar[0])
+                    elif out_channel:
+                        for i, j in T.Parallel(block_e, block_f):
+                            e = be * block_e + i
+                            f = bf * block_f + j
+                            if e < events and f < channels:
+                                if atomic:
+                                    T.atomic_add(Out[RowsMap[0, e], f, o], acc[i, j])
+                                else:
+                                    Out[RowsMap[0, e], f, o] = acc[i, j]
+                    else:
+                        T.reduce_sum(acc, by_event, dim=1)
+                        T.copy(by_event, reduced_events)
+                        T.sync_threads()
+                        if tx < block_e:
+                            e = be * block_e + tx
+                            if e < events:
+                                T.atomic_add(
+                                    Out[RowsMap[0, e], 0, o], reduced_events[tx]
+                                )
 
     return main
 

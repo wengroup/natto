@@ -43,7 +43,7 @@ def test_contraction_slots(dtype, shared_y, backend, harmonic, generated):
 
 
 def _check_contraction_slots(
-    dtype, shared_y, backend, harmonic, *, weight_rows=Rows.SINGLE
+    dtype, shared_y, backend, harmonic, *, weight_rows=Rows.SINGLE, indexed_output=False
 ):
     """Check values and two derivatives under the caller's execution policy."""
     events, channels = 35, 33
@@ -59,7 +59,9 @@ def _check_contraction_slots(
         harmonic=harmonic,
     ).to(device="cuda", dtype=dtype)
     slots = dict(
-        g=Slot(Rows.IDENTITY, events),
+        g=Slot(torch.arange(events, device="cuda") % 5, 5)
+        if indexed_output
+        else Slot(Rows.IDENTITY, events),
         x=Slot(torch.arange(events, device="cuda") % 3, 4),
         w=Slot(weight_rows, 1 if weight_rows is Rows.SINGLE else events),
         y=Slot(
@@ -186,8 +188,8 @@ def test_graph_sizes_and_strides_reuse_kernel(
         lambda *args: tracked_factory(harmonic_factory, *args),
     )
 
-    def track_generated(plan):
-        factory = generated_factory(plan)
+    def track_generated(plan, group=1):
+        factory = generated_factory(plan, group)
 
         return lambda *args: tracked_factory(factory, *args)
 

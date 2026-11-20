@@ -417,6 +417,14 @@ checkpoint/ASE integration (`261115-schedule-final`, acceptance job 17460).
 Float64 PyTorch supplies the numerical reference; the fused GPU acceptance runs
 use float32. Graph-size and stride tests verify kernel reuse without input packing.
 
+For generated edge messages, `TileLangSchedule(contraction="generated",
+receiver_output_group=9)` assigns up to nine consecutive output components
+to each event/channel block. The default is one. A per-workload execution
+profile can set this independently for each layer. On the RTX 5090 pilot
+with 8,192 Si atoms, two layers and 128 channels, group sizes 1 and 9 for
+the respective layers at maximum rank 2, and 16 for both at maximum rank 3,
+reduced whole-model time by about 3.5–4.7%.
+
 The fixed TileLang schedule uses four ordinary events by 32 channels with 128
 threads; shared-row reductions retain 32 events. This schedule was selected from
 measured candidates, not an exhaustive search. The archived screening and paired

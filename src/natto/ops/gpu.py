@@ -87,6 +87,8 @@ class TileLangSchedule:
         contraction: As in TritonSchedule.
         message_reduction: As in TritonSchedule. Receiver groups use block_e
             incoming events per tile.
+        receiver_output_group: Maximum consecutive output components per block for
+            generated, atomically accumulated edge messages. Defaults to one.
         weight_layout: ``default`` or experimental ``channel_contiguous`` storage
             for channelled, per-event weight outputs. Logical shapes are unchanged;
             shared weights and other output slots retain their ordinary layout.
@@ -100,6 +102,7 @@ class TileLangSchedule:
     message_reduction: str = "atomic"
     weight_reduction: str = "atomic"
     weight_layout: str = "default"
+    receiver_output_group: int = 1
 
     def __post_init__(self):
         _validate(
@@ -111,6 +114,15 @@ class TileLangSchedule:
                 shared_events=(16, 32, 64),
             ),
         )
+        if (
+            type(self.receiver_output_group) is not int
+            or self.receiver_output_group < 1
+        ):
+            raise ValueError("receiver_output_group must be a positive integer")
+        if self.receiver_output_group > 1 and (
+            self.contraction != "generated" or self.message_reduction != "atomic"
+        ):
+            raise ValueError("output grouping requires generated atomic edge messages")
         if self.weight_layout not in ("default", "channel_contiguous"):
             raise ValueError("weight_layout must be default or channel_contiguous")
         if self.threads < self.block_f:
