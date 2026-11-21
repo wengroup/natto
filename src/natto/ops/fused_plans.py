@@ -138,7 +138,7 @@ class FusedEdge(nn.Module):
         """x (Nx, S, F, W1), y (Ny, W2) and W (Nw, S_w, P, F), read as ``slots``
         declares, to (Ng, S', F, W3)."""
         sectors, weight_sectors = x.shape[1], W.shape[1]
-        table = self._table(sectors, weight_sectors, x)
+        table = self.contraction_table(sectors, weight_sectors, x)
         op = Contraction(table, num_events, slots, self.backend, harmonic=self.harmonic)
         x_slot = x.transpose(1, 2).flatten(2)  # (Nx, F, S W1)
         w_slot = W.flatten(1, 2).transpose(1, 2)  # (Nw, F, S_w P)
@@ -148,25 +148,44 @@ class FusedEdge(nn.Module):
 
         return h.unflatten(2, (output_sectors, output_width)).transpose(1, 2)
 
-    def _table(self, sectors: int, weight_sectors: int, like: Tensor) -> TermTable:
+    def contraction_table(
+        self, sectors: int, weight_sectors: int, like: Tensor
+    ) -> TermTable:
+        """Return cached sparse terms for an external contraction kernel.
+
+        Args:
+            sectors: Number of feature sectors.
+            weight_sectors: Number of weight sectors.
+            like: Tensor supplying the table device and dtype.
+
+        Returns:
+            Contraction terms in the plan's component order.
+        """
+
         if weight_sectors not in (1, sectors):
             raise ValueError(f"W has {weight_sectors} sectors; x has {sectors}")
         prepare = self.harmonic or _prepare_harmonic()
         key = f"{sectors}_{weight_sectors}"
         if prepare and not self.harmonic:
             key += "_harmonic"
-        if key not in self.tables:
-            table = edge_table(
-                self.expression,
-                self.L3,
-                sectors,
-                weight_sectors,
-                self.parity,
-                harmonic=prepare,
-            )
-            self.tables[key] = table.to(device=like.device, dtype=like.dtype)
+        if key in self.tables:
+            table = typing.cast(TermTable, self.tables[key])
+            if table.coef.device == like.device and table.coef.dtype == like.dtype:
+                return table
+        # Keep one active table per sector layout. A caller may still be using
+        # the previous table in backward, so replace it instead of casting it.
+        table = edge_table(
+            self.expression,
+            self.L3,
+            sectors,
+            weight_sectors,
+            self.parity,
+            harmonic=prepare,
+        )
+        table = table.to(device=like.device, dtype=like.dtype)
+        self.tables[key] = table
 
-        return typing.cast(TermTable, self.tables[key])
+        return table
 
 
 class FusedAtom(nn.Module):

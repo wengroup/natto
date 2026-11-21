@@ -87,6 +87,22 @@ def test_weight_row_bounds(strategy, bad):
     torch.testing.assert_close(tp(*args, weight_rows=prepared), expected)
 
 
+def test_table_follows_kernel_input():
+    tp, _ = message("fused", 1, 1, False, backend="torch")
+    plan = tp.edge.plan
+    single = plan.contraction_table(1, 1, torch.empty(0, dtype=torch.float32))
+    like = torch.empty(0, dtype=torch.float64)
+    double = plan.contraction_table(1, 1, like)
+    assert single.coef.dtype == torch.float32
+    assert double.coef.dtype == torch.float64
+    assert plan.contraction_table(1, 1, like) is double
+    torch.testing.assert_close(double.coef, single.exact("coef", like), rtol=0, atol=0)
+    if torch.cuda.is_available():
+        gpu = plan.contraction_table(1, 1, like.cuda())
+        assert gpu.coef.is_cuda
+        assert not double.coef.is_cuda
+
+
 def test_fused_no_edges():
     # cast before the first call: the lazily built table takes the input dtype
     tp, P = message("fused", 1, 1, False, backend="torch")

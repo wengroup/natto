@@ -103,9 +103,7 @@ class MessageTP(nn.Module):
         plan = self.edge.plan
         if weight_rows is not None:
             if isinstance(weight_rows, WeightRows):
-                if weight_rows._num_rows != len(W):
-                    raise ValueError("weight row count differs from the prepared map")
-                weight_rows = weight_rows._indices
+                weight_rows = weight_rows.for_kernel(sender.numel(), len(W), W.device)
             else:
                 _check_weight_rows(weight_rows, len(W))
             if weight_rows.shape != (sender.numel(),) or weight_rows.device != W.device:
@@ -157,6 +155,26 @@ class WeightRows:
 
     def __len__(self) -> int:
         return len(self._indices)
+
+    def for_kernel(self, events: int, rows: int, device: torch.device) -> Tensor:
+        """Borrow validated indices for read-only use by a contraction kernel.
+
+        Args:
+            events: Number of directed events in this call.
+            rows: Number of rows in the indexed input.
+            device: Device on which the kernel consumes indices.
+
+        Returns:
+            The existing index tensor. Callers must not mutate it.
+        """
+        if (
+            rows != self._num_rows
+            or events != len(self)
+            or self._indices.device != device
+        ):
+            raise ValueError("prepared weight map does not match the contraction")
+
+        return self._indices
 
     def to(self, device: torch.device | str) -> WeightRows:
         """Return a map on the requested message-passing device."""
