@@ -17,6 +17,7 @@ import triton.language as tl
 from natto.ops.fused import INDEX, SLOTS, Contraction, Rows, Slot, SlotName
 from natto.ops.gpu import (
     _receiver_groups,
+    _receiver_order,
     _resolve_execution,
     _selected_schedule,
 )
@@ -165,6 +166,34 @@ def contract(
             tuple("qabc".index(INDEX[s]) for s in inputs),
             output_width,
         )
+        if execution.segmented:
+            from natto.ops.triton.segmented import kernel as segmented_kernel
+
+            order = _receiver_order(op)
+            maps = [
+                order if slots[s].rows is Rows.IDENTITY else rows[s][order]
+                for s in (out, *inputs)
+            ]
+            grid = (triton.cdiv(op.num_events, 8), channel_blocks, output_width)
+            segmented_kernel(plan)[grid](
+                result,
+                maps[0],
+                a,
+                b,
+                c,
+                *maps[1:],
+                table.exact("coef", like),
+                op.num_events,
+                num_channels,
+                *result.stride(),
+                *(stride for s in inputs for stride in _strides(slots[s], tensors[s])),
+                8,
+                schedule.block_f,
+                schedule.atomic_order,
+                num_warps=schedule.num_warps,
+            )
+
+            return result
         kernel(plan, split_output)[grid](
             target,
             a,

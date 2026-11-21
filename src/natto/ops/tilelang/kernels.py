@@ -14,6 +14,7 @@ import torch
 from natto.ops.fused import INDEX, SLOTS, Contraction, Rows, SlotName
 from natto.ops.gpu import (
     _receiver_groups,
+    _receiver_order,
     _resolve_execution,
     _selected_schedule,
 )
@@ -71,7 +72,16 @@ def contract(
 
         return mapping
 
-    maps = torch.stack([rows(s) for s in [out, *inputs]])
+    if execution.segmented:
+        order = _receiver_order(op)
+        maps = torch.stack(
+            [
+                order if slots[s].rows is Rows.IDENTITY else rows(s)[order]
+                for s in (out, *inputs)
+            ]
+        )
+    else:
+        maps = torch.stack([rows(s) for s in (out, *inputs)])
     values = [
         (tensors[s] if slots[s].channel else tensors[s].unsqueeze(1)) for s in inputs
     ]
@@ -115,7 +125,11 @@ def contract(
         group = 1
         if out == "g" and isinstance(slots[out].rows, torch.Tensor):
             group = min(schedule.receiver_output_group, shape[-1])
-        factory = generated_kernel(plan, group)
+        factory = (
+            generated_kernel(plan, group, segmented=True)
+            if execution.segmented
+            else generated_kernel(plan, group)
+        )
     kernel = factory(
         tuple(values[0].shape[1:]),
         tuple(values[1].shape[1:]),
@@ -127,7 +141,9 @@ def contract(
         shared,
         slots[out].rows is not Rows.IDENTITY,
         slots[out].channel,
-        schedule.shared_events if shared else schedule.block_e,
+        schedule.shared_events
+        if shared
+        else (8 if execution.segmented else schedule.block_e),
         schedule.block_f,
         schedule.threads,
         two_stage,
@@ -262,6 +278,7 @@ def _build_kernel(
     threads,
     partial,
     channel_contiguous=False,
+    segmented=False,
     arithmetic=_direct_arithmetic,
     group=1,
 ):
@@ -329,7 +346,43 @@ def _build_kernel(
                         block_e,
                         block_f,
                     )
-                    if shared:
+                    if segmented:
+                        scratch = T.alloc_shared((block_e, block_f), dtype)
+                        total_run = T.alloc_var(dtype)
+                        T.copy(acc, scratch)
+                        T.sync_threads()
+                        if tx < block_f and bf * block_f + tx < channels:
+                            total_run = 0.0
+                            for i in T.serial(block_e):
+                                e = be * block_e + i
+                                if e < events:
+                                    row = RowsMap[0, e]
+                                    total_run += scratch[i, tx]
+                                    if (
+                                        i == block_e - 1
+                                        or e == events - 1
+                                        or row != RowsMap[0, T.min(e + 1, events - 1)]
+                                    ):
+                                        if (
+                                            be * block_e > 0
+                                            and row
+                                            == RowsMap[0, T.max(be * block_e - 1, 0)]
+                                        ) or (
+                                            (be + 1) * block_e < events
+                                            and row
+                                            == RowsMap[
+                                                0, T.min((be + 1) * block_e, events - 1)
+                                            ]
+                                        ):
+                                            T.atomic_add(
+                                                Out[row, bf * block_f + tx, o],
+                                                total_run,
+                                            )
+                                        else:
+                                            Out[row, bf * block_f + tx, o] = total_run
+                                        total_run = 0.0
+                        T.sync_threads()
+                    elif shared:
                         T.reduce_sum(acc, by_channel, dim=0)
                         if out_channel:
                             T.copy(by_channel, reduced)

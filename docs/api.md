@@ -133,10 +133,11 @@ print(profile.hits, profile.misses)
 Execution choices are independent schedule fields on both backends:
 
 - `contraction`: `default`, `direct`, `harmonic_first`, or `generated`.
-- `message_reduction`: `atomic` (default) or `receiver_grouped`.
+- `message_reduction`: `atomic` (default), `receiver_grouped`, or `receiver_segmented`.
 - `weight_reduction`: `atomic` (default) or `two_stage`.
 
-Receiver reduction currently requires `contraction="direct"`; unsupported
+Receiver-owned grouping requires `contraction="direct"`. Eight-edge segmentation
+requires `contraction="generated"`. Unsupported
 combinations raise at schedule construction, including `default` with `receiver_grouped`.
 Weight reduction can be combined with every arithmetic choice. Harmonic arithmetic
 falls back to direct for ineligible slots and two-stage shared-weight outputs;
@@ -237,6 +238,14 @@ are in `261116-tilelang-l3-long/` (job 17542), with `acceptance.json`,
 Each directory contains `submit.py`, immutable source snapshots, hashes, logs
 and JSONL results. The initial selection-only failure is retained separately
 as job 17511; no GPU test ran in that attempt.
+
+Select eight-edge segmentation with `TritonSchedule(contraction="generated",
+message_reduction="receiver_segmented")` or the equivalent `TileLangSchedule`.
+The option applies to indexed, channelled receiver outputs. The contraction sorts
+receiver indices internally, reusing the ordering through higher derivatives.
+Complete receivers within each eight-edge tile have a single writer. Receivers
+that cross tile boundaries use atomic additions. Compare with generated atomic
+accumulation including sorting and workspace costs.
 
 Both backends additionally accept `contraction="direct", message_reduction="receiver_grouped"` in their schedule as
 an explicit experiment. Indexed `g` outputs group events by receiver and accumulate locally

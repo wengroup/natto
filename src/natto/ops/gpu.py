@@ -40,6 +40,8 @@ class TritonSchedule:
             Harmonic-ineligible slots and two-stage harmonic weight outputs
             use direct arithmetic.
         message_reduction: ``atomic`` or ``receiver_grouped`` for indexed g outputs.
+            receiver_segmented uses generated arithmetic on eight receiver-sorted
+            edges per tile for channelled indexed g outputs.
             Receiver grouping currently requires explicit ``direct`` arithmetic;
             other output slots retain ordinary accumulation.
     """
@@ -120,9 +122,10 @@ class TileLangSchedule:
         ):
             raise ValueError("receiver_output_group must be a positive integer")
         if self.receiver_output_group > 1 and (
-            self.contraction != "generated" or self.message_reduction != "atomic"
+            self.contraction != "generated"
+            or self.message_reduction == "receiver_grouped"
         ):
-            raise ValueError("output grouping requires generated atomic edge messages")
+            raise ValueError("output grouping requires generated edge messages")
         if self.weight_layout not in ("default", "channel_contiguous"):
             raise ValueError("weight_layout must be default or channel_contiguous")
         if self.threads < self.block_f:
@@ -298,6 +301,7 @@ class _ResolvedExecution:
     contraction: str
     receiver: bool
     two_stage: bool
+    segmented: bool
     harmonic_groups: object = None
 
 
@@ -332,23 +336,58 @@ def _resolve_execution(schedule, op, out):
         if groups is None:
             arithmetic = "direct"
 
-    return _ResolvedExecution(arithmetic, receiver, two_stage, groups)
+    segmented = (
+        schedule.message_reduction == "receiver_segmented"
+        and out == "g"
+        and op.slots[out].channel
+        and isinstance(op.slots[out].rows, torch.Tensor)
+    )
+
+    return _ResolvedExecution(arithmetic, receiver, two_stage, segmented, groups)
+
+
+@dataclass
+class _ReceiverLayout:
+    rows: torch.Tensor
+    version: int | None
+    num_rows: int
+    order: torch.Tensor
+    offsets: torch.Tensor | None = None
+
+
+def _receiver_layout(op):
+    slot = op.slots["g"]
+    rows = slot.rows
+    # Inference tensors have no mutation counter. Rebuild their layout on use.
+    version = None if torch.is_inference(rows) else rows._version
+    cached = getattr(op, "_receiver_layout", None)
+    if (
+        version is not None
+        and cached is not None
+        and cached.rows is rows
+        and cached.version == version
+        and cached.num_rows == slot.num_rows
+    ):
+        return cached
+    layout = _ReceiverLayout(
+        rows, version, slot.num_rows, torch.argsort(rows, stable=True)
+    )
+    op._receiver_layout = layout if version is not None else None
+
+    return layout
+
+
+def _receiver_order(op):
+    return _receiver_layout(op).order
 
 
 def _receiver_groups(op):
-    # Metadata belongs to this autograd graph, never a process-wide graph cache.
-    # Preserve original event indices so edge inputs and their gradients retain
-    # their original order. Reuse the same permutation in higher derivatives.
-    groups = getattr(op, "_receiver_groups", None)
-    if groups is None:
-        rows = op.slots["g"].rows
-        permutation = torch.argsort(rows, stable=True)
-        boundaries = torch.arange(op.slots["g"].num_rows + 1, device=rows.device)
-        offsets = torch.searchsorted(rows[permutation], boundaries)
-        groups = permutation, offsets
-        op._receiver_groups = groups
+    layout = _receiver_layout(op)
+    if layout.offsets is None:
+        boundaries = torch.arange(layout.num_rows + 1, device=layout.rows.device)
+        layout.offsets = torch.searchsorted(layout.rows[layout.order], boundaries)
 
-    return groups
+    return layout.order, layout.offsets
 
 
 def _weight_output_layout(backend, op, out):
@@ -454,6 +493,7 @@ def _kernel_revision():
         "fused_plans.py",
         "codegen.py",
         "triton/generated.py",
+        "triton/segmented.py",
         "tilelang/generated.py",
         "triton/kernels.py",
         "triton/harmonic.py",
@@ -484,8 +524,17 @@ def _validate(schedule, choices):
     arithmetics = ("default", "direct", "harmonic_first", "generated")
     if schedule.contraction not in arithmetics:
         raise ValueError(f"contraction must be one of {arithmetics}")
-    if schedule.message_reduction not in ("atomic", "receiver_grouped"):
-        raise ValueError("message_reduction must be atomic or receiver_grouped")
+    if schedule.message_reduction not in (
+        "atomic",
+        "receiver_grouped",
+        "receiver_segmented",
+    ):
+        raise ValueError("unknown message_reduction")
+    if (
+        schedule.message_reduction == "receiver_segmented"
+        and schedule.contraction != "generated"
+    ):
+        raise ValueError("receiver_segmented requires generated contraction")
     if (
         schedule.message_reduction == "receiver_grouped"
         and schedule.contraction != "direct"

@@ -9,7 +9,7 @@ from natto.ops.codegen import compile_source, emit
 
 
 @lru_cache(maxsize=128)
-def kernel(plan, group=1):
+def kernel(plan, group=1, *, segmented=False):
     from natto.ops.tilelang.kernels import _build_kernel
 
     blocks = [
@@ -45,7 +45,7 @@ def kernel(plan, group=1):
     execute = tilelang.jit(target="cuda", execution_backend="tvm_ffi")(_build_kernel)
 
     def factory(*args):
-        return execute(*args, arithmetic=arithmetic, group=group)
+        return execute(*args, arithmetic=arithmetic, group=group, segmented=segmented)
 
     # The frontend can retain parsed macros independently. Source ownership is
     # therefore attached to our factory, which alone initiates specialization.

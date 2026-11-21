@@ -427,3 +427,45 @@ def test_tilelang_generated_source_lifetime():
     gc.collect()
     assert owner() is None
     assert not filenames.intersection(linecache.cache)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("backend", ["triton", "tilelang"])
+def test_segmented_unsorted_receiver_gradients(backend):
+    """Unsorted receivers cross tile boundaries through double backward."""
+    pytest.importorskip(backend)
+    from natto.ops import TileLangSchedule, TritonSchedule, gpu_execution
+
+    schedule = TritonSchedule if backend == "triton" else TileLangSchedule
+    with gpu_execution(
+        **{
+            backend: schedule(
+                contraction="generated", message_reduction="receiver_segmented"
+            )
+        }
+    ):
+        _check_contraction_slots(
+            torch.float32, False, backend, False, indexed_output=True
+        )
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_receiver_layout_after_map_changes(inference):
+    from types import SimpleNamespace
+
+    from natto.ops.gpu import _receiver_groups, _receiver_order
+
+    with torch.inference_mode(inference):
+        rows = torch.tensor([0, 0, 1])
+        op = SimpleNamespace(slots={"g": Slot(rows, 2)})
+        _receiver_groups(op)
+        rows.copy_(torch.tensor([1, 0, 1]))
+        assert _receiver_order(op).tolist() == [1, 0, 2]
+        order, offsets = _receiver_groups(op)
+        assert offsets.tolist() == [0, 1, 3]
+        replacement = rows.clone()
+        replacement.copy_(torch.tensor([0, 1, 0]))
+        op.slots["g"] = Slot(replacement, 3)
+        order, offsets = _receiver_groups(op)
+        assert order.tolist() == [0, 2, 1]
+        assert offsets.tolist() == [0, 2, 3, 3]
