@@ -311,6 +311,7 @@ class Contraction:
     ):
         self.default_harmonic = bool(table.harmonic) if harmonic is None else harmonic
         self._execution = None
+        self.channel_contiguous_weight_grad = False
         self.table, self.num_events = table, num_events
         self.slots, self.backend = slots, backend
 
@@ -398,7 +399,23 @@ class _Contract(torch.autograd.Function):
         grads = []
         for n, s in enumerate(slots):
             if ctx.needs_input_grad[2 + n]:
-                grads.append(op(s, **{t: tensors[t] for t in SLOTS if t != s}))
+                # The radial projection stores channels contiguously. Match that
+                # layout in its differentiable adjoint; doing so in the final
+                # parameter backward raises peak memory for force-loss training.
+                radial_adjoint = (
+                    s == "w"
+                    and op.backend.name == "triton"
+                    and torch.is_grad_enabled()
+                    and op.slots["w"].channel
+                    and isinstance(op.slots["w"].rows, Tensor)
+                    and not op.slots["y"].channel
+                    and tensors["w"].stride(1) == 1
+                )
+                derivative = op
+                if radial_adjoint != op.channel_contiguous_weight_grad:
+                    derivative = copy.copy(op)
+                    derivative.channel_contiguous_weight_grad = radial_adjoint
+                grads.append(derivative(s, **{t: tensors[t] for t in SLOTS if t != s}))
             else:
                 grads.append(None)
 

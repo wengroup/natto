@@ -113,7 +113,11 @@ def contract(
     schedule = schedule or _selected_schedule("triton", op, out, tensors)
     execution = _resolve_execution(schedule, op, out)
     two_stage = execution.two_stage
-    result = like.new_empty(shape) if two_stage else like.new_zeros(shape)
+    if op.channel_contiguous_weight_grad:
+        rows, channels, components = shape
+        result = like.new_zeros((rows, components, channels)).transpose(1, 2)
+    else:
+        result = like.new_empty(shape) if two_stage else like.new_zeros(shape)
 
     def row_map(slot: Slot) -> torch.Tensor:
         if slot.rows is Rows.IDENTITY:

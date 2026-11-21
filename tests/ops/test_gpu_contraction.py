@@ -20,6 +20,32 @@ from .helpers import check_gpu_precision
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_channel_free_indexed_weight_double_backward():
+    pytest.importorskip("triton")
+    table = TermTable([(0, 0, 0, 0, 1)], dict(q=1, a=1, b=1, c=1)).cuda()
+    rows = torch.zeros(2, device="cuda", dtype=torch.long)
+    slots = dict(
+        g=Slot(Rows.IDENTITY, 2),
+        x=Slot(Rows.IDENTITY, 2),
+        y=Slot(Rows.IDENTITY, 2, channel=False),
+        w=Slot(rows, 1, channel=False),
+    )
+    op = Contraction(table, 2, slots, select_backend("triton"))
+    x = (
+        torch.tensor([2.0, 3.0, 4.0, 5.0], device="cuda", dtype=torch.float32)
+        .reshape(2, 2, 1)
+        .requires_grad_()
+    )
+    y = x.new_tensor([[2.0], [3.0]])
+    w = x.new_ones((1, 1), requires_grad=True)
+    result = op("g", x=x, y=y, w=w)
+    (dw,) = torch.autograd.grad(result.sum(), w, create_graph=True)
+    torch.testing.assert_close(dw, x.new_tensor([[37.0]]))
+    (dx,) = torch.autograd.grad(dw.sum(), x)
+    torch.testing.assert_close(dx, y[:, None, :].expand_as(x))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("shared_y", [False, True])
 @pytest.mark.parametrize("backend", ["triton", "tilelang"])

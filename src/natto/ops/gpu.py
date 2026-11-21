@@ -224,6 +224,7 @@ class GPUProfile:
             op.default_harmonic,
             bool(op.table.harmonic),
             out,
+            _weight_output_layout(backend, op, out),
             _size_bucket(op.num_events),
             tuple(slots),
         )
@@ -350,6 +351,26 @@ def _receiver_groups(op):
     return groups
 
 
+def _weight_output_layout(backend, op, out):
+    # Older profiles did not distinguish these two writes. Keep unaffected
+    # keys stable and require a fresh measurement for the ambiguous entries.
+    slot = op.slots["w"]
+    if (
+        backend == "triton"
+        and out == "w"
+        and slot.channel
+        and isinstance(slot.rows, torch.Tensor)
+        and not op.slots["y"].channel
+    ):
+        return (
+            "channel_contiguous"
+            if op.channel_contiguous_weight_grad
+            else "component_contiguous"
+        )
+
+    return None
+
+
 def _workload_key(backend, op, out, tensors):
     from natto.ops.fused import SLOTS, Rows
 
@@ -386,7 +407,7 @@ def _workload_key(backend, op, out, tensors):
             )
         )
 
-    return dict(
+    key = dict(
         backend=backend,
         environment=_digest(environment),
         dtype=str(like.dtype),
@@ -397,6 +418,11 @@ def _workload_key(backend, op, out, tensors):
         events=_size_bucket(op.num_events),
         slots=slots,
     )
+    layout = _weight_output_layout(backend, op, out)
+    if layout is not None:
+        key["output_layout"] = layout
+
+    return key
 
 
 def _size_bucket(size):

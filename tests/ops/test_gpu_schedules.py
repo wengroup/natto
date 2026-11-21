@@ -63,6 +63,30 @@ def test_profile_roundtrip_and_fallback(tmp_path, monkeypatch):
     assert incompatible.hits == 0 and incompatible.misses == 1
 
 
+def test_profile_distinguishes_indexed_weight_output_layouts(tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu, "_device_environment", lambda *_: {"gpu": "one"})
+    table = TermTable([(0, 0, 0, 0, 1)], dict(q=1, a=1, b=1, c=1))
+    slots = dict(
+        g=Slot(Rows.IDENTITY, 2),
+        x=Slot(Rows.IDENTITY, 2),
+        y=Slot(Rows.IDENTITY, 2, channel=False),
+        w=Slot(torch.zeros(2, dtype=torch.long), 1),
+    )
+    op = Contraction(table, 2, slots, TorchBackend())
+    values = dict(g=torch.ones(2, 3, 1), x=torch.ones(2, 3, 1), y=torch.ones(2, 1))
+    profile = GPUProfile()
+    for flag, block in ((False, 16), (True, 64)):
+        op.channel_contiguous_weight_grad = flag
+        digest, key = profile._key("triton", op, "w", values)
+        profile.entries[digest] = (key, TritonSchedule(block_f=block))
+    path = tmp_path / "layouts.json"
+    profile.save(path)
+    loaded = GPUProfile.load(path)
+    for flag, block in ((True, 64), (False, 16)):
+        op.channel_contiguous_weight_grad = flag
+        assert loaded._select("triton", op, "w", values).block_f == block
+
+
 def test_schedule_layout_constraints():
     with pytest.raises(ValueError):
         TritonSchedule(block_f=48)
