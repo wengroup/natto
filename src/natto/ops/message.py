@@ -98,18 +98,16 @@ class MessageTP(nn.Module):
             Shape (num_receivers, S', F, sum(2 l3 + 1)), with S' = 2 under
             ``parity``.
         """
+        weight_rows = resolve_weight_rows(weight_rows, sender.numel(), len(W), W.device)
+        if self.edge.supports_indexed:
+            return self.edge.indexed(
+                x, y, W, sender, receiver, num_receivers, weight_rows=weight_rows
+            )
         if weight_rows is not None:
-            if isinstance(weight_rows, WeightRows):
-                weight_rows = weight_rows.for_kernel(sender.numel(), len(W), W.device)
-            else:
-                _check_weight_rows(weight_rows, len(W))
-            if weight_rows.shape != (sender.numel(),) or weight_rows.device != W.device:
-                raise ValueError(
-                    "expected one weight index per edge on the weight device"
-                )
-
-        return self.edge.plan.message(
-            x, y, W, sender, receiver, num_receivers, weight_rows=weight_rows
+            W = W.index_select(0, weight_rows)
+        messages = self.edge(x[sender], y, W)
+        return messages.new_zeros((num_receivers, *messages.shape[1:])).index_add_(
+            0, receiver, messages
         )
 
     def edges(self, x: Tensor, y: Tensor, W: Tensor) -> Tensor:
@@ -175,6 +173,18 @@ class WeightRows:
         moved._indices = self._indices.to(device)
 
         return moved
+
+
+def resolve_weight_rows(indices, events, rows, device):
+    """Validate an optional row map or borrow its previously validated indices."""
+    if indices is None:
+        return None
+    if isinstance(indices, WeightRows):
+        return indices.for_kernel(events, rows, device)
+    _check_weight_rows(indices, rows)
+    if indices.shape != (events,) or indices.device != device:
+        raise ValueError("expected one weight index per edge on the weight device")
+    return indices
 
 
 def _check_weight_rows(indices: Tensor, num_rows: int) -> None:

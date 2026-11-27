@@ -12,6 +12,28 @@ from functools import lru_cache
 from itertools import combinations
 
 
+class ContractionArithmetic:
+    """Prepared arithmetic for custom kernels with caller-supplied operand loads."""
+
+    def __init__(self, table, like):
+        self._table = table
+        self.coefficients = table.exact("coef", like)
+
+    def for_slot(self, slot):
+        """Return expression groups and ordered input names for an output slot."""
+        from natto.ops.fused import INDEX, SLOTS
+
+        inputs = tuple(s for s in SLOTS if s != slot)
+        width = self._table.sizes[INDEX[slot]]
+        groups = expressions(
+            self._table.component_indices,
+            "qabc".index(INDEX[slot]),
+            tuple("qabc".index(INDEX[s]) for s in inputs),
+            width,
+        )
+        return groups, inputs
+
+
 @lru_cache(maxsize=128)
 def expressions(indices, output_column, input_columns, width):
     """Group each output by the pair that eliminates most repeated products.

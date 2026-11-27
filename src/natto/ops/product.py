@@ -78,6 +78,35 @@ class EdgeTP(nn.Module):
         self.expression = get_tp_expression(paths, L1=L1, L2=L2)
         self.plan = edge_plan(strategy, self.expression, L3, parity, self.backend)
 
+    @property
+    def supports_indexed(self) -> bool:
+        """Whether this plan can contract directly into indexed output rows."""
+        return hasattr(self.plan, "message")
+
+    def indexed(
+        self, x, y, W, input_rows, output_rows, num_outputs, *, weight_rows=None
+    ):
+        """Contract event operands using explicit feature, weight and output rows.
+
+        Each event reads x at input_rows and accumulates into output_rows.
+        Weight rows, when supplied, must already be validated by the caller.
+        Use only with a plan that supports indexed execution.
+        """
+        if not self.supports_indexed:
+            raise ValueError(f"{self.strategy!r} has no indexed contraction")
+
+        return self.plan.message(
+            x, y, W, input_rows, output_rows, num_outputs, weight_rows=weight_rows
+        )
+
+    def generated_arithmetic(self, input_sectors, weight_sectors, like):
+        """Prepare slot expressions and coefficients for a custom fused kernel."""
+        from natto.ops.codegen import ContractionArithmetic
+
+        return ContractionArithmetic(
+            self.plan.contraction_table(input_sectors, weight_sectors, like), like
+        )
+
     def forward(self, x: Tensor, y: Tensor, W: Tensor) -> Tensor:
         """
         Args:

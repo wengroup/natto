@@ -80,3 +80,33 @@ def test_failed_generation_releases_source():
     with pytest.raises(RuntimeError):
         compile_source('raise RuntimeError("generation failed")\n', {}, "kernel")
     assert not set(linecache.cache).difference(before)
+
+
+def test_custom_kernel_arithmetic_matches_dense_adjoint():
+    """Frozen inference uses the same prepared coefficients for forward and forces."""
+    import torch
+
+    from natto.ops import EdgeTP
+
+    paths = [(0, 1, 1), (1, 1, 0), (1, 1, 2), (1, 0, 1)]
+    args = (paths, 1, 1, [0, 1, 2])
+    gen = torch.Generator().manual_seed(27)
+    values = {
+        slot: torch.randn(size, dtype=torch.float64, generator=gen, requires_grad=True)
+        for slot, size in (("x", 4), ("y", 4), ("w", 4), ("g", 9))
+    }
+    x, y, w = (values[key] for key in ("x", "y", "w"))
+    output = EdgeTP(*args)(x[None, None], y, w[None, :, None]).flatten()
+    gradients = torch.autograd.grad(output @ values["g"], (x, y, w))
+    arithmetic = EdgeTP(*args, strategy="fused").generated_arithmetic(1, 1, x)
+    for slot, expected in zip(("g", "x", "y", "w"), (output, *gradients), strict=True):
+        groups, inputs = arithmetic.for_slot(slot)
+        actual = []
+        for row in groups:
+            namespace = dict(
+                inputs=[values[k] for k in inputs], coef=arithmetic.coefficients
+            )
+            lines = emit(row, lambda i, j: f"inputs[{i}][{j}]", lambda k: f"coef[{k}]")
+            exec("\n".join(lines), namespace)
+            actual.append(torch.as_tensor(namespace["value"], dtype=x.dtype))
+        torch.testing.assert_close(torch.stack(actual), expected)

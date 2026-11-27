@@ -71,18 +71,6 @@ class EdgePlan(typing.Protocol):
 
     def __call__(self, x: Tensor, y: Tensor, W: Tensor) -> Tensor: ...
 
-    def message(
-        self,
-        x: Tensor,
-        y: Tensor,
-        W: Tensor,
-        sender: Tensor,
-        receiver: Tensor,
-        num_receivers: int,
-        *,
-        weight_rows: Tensor | None = None,
-    ) -> Tensor: ...
-
     def multiplications(self) -> dict[str, int] | None: ...
 
 
@@ -270,37 +258,10 @@ class _DensePlan(nn.Module):
         return None
 
 
-class _GatherScatterMessage:
-    """Receiver sum for plans that evaluate one product per edge."""
-
-    def message(
-        self,
-        x: Tensor,
-        y: Tensor,
-        W: Tensor,
-        sender: Tensor,
-        receiver: Tensor,
-        num_receivers: int,
-        *,
-        weight_rows: Tensor | None = None,
-    ) -> Tensor:
-        """Gather sender features and sum the weighted products onto receivers."""
-        if weight_rows is not None:
-            W = W.index_select(0, weight_rows)
-        messages = self(x[sender], y, W)
-        out = messages.new_zeros((num_receivers, *messages.shape[1:]))
-
-        return out.index_add(0, receiver, messages)
-
-
-class _DenseEdge(_GatherScatterMessage, _DensePlan):
-    """Dense weighted products with ordinary receiver accumulation."""
-
-
 def _dense_edge(
     expr: TPExpression, L3: list[int], parity: bool, backend: Backend
 ) -> EdgePlan:
-    return _DenseEdge(expr, L3, parity=parity)
+    return _DensePlan(expr, L3, parity=parity)
 
 
 def _dense_atom(
@@ -619,7 +580,7 @@ def _gather(W: Tensor, index: Tensor | None) -> Tensor:
     return W if index is None else W[index]
 
 
-class _EdgeSums(_GatherScatterMessage, nn.Module):
+class _EdgeSums(nn.Module):
     """An edge plan from partial sums, with the sector routing of ``parity``.
 
     Args:
