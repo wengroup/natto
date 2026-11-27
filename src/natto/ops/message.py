@@ -22,8 +22,6 @@ from copy import copy
 import torch
 from torch import Tensor, nn
 
-from natto.ops.frame_fused import FusedFrame
-from natto.ops.fused_plans import FusedEdge
 from natto.ops.product import EdgeTP, Path
 from natto.ops.strategies import EDGE_STRATEGIES
 
@@ -100,7 +98,6 @@ class MessageTP(nn.Module):
             Shape (num_receivers, S', F, sum(2 l3 + 1)), with S' = 2 under
             ``parity``.
         """
-        plan = self.edge.plan
         if weight_rows is not None:
             if isinstance(weight_rows, WeightRows):
                 weight_rows = weight_rows.for_kernel(sender.numel(), len(W), W.device)
@@ -110,17 +107,10 @@ class MessageTP(nn.Module):
                 raise ValueError(
                     "expected one weight index per edge on the weight device"
                 )
-            if isinstance(plan, FusedEdge):
-                return plan.message(
-                    x, y, W, sender, receiver, num_receivers, weight_rows=weight_rows
-                )
-            W = W.index_select(0, weight_rows)
-        if isinstance(plan, (FusedEdge, FusedFrame)):
-            return plan.message(x, y, W, sender, receiver, num_receivers)
-        m = self.edge(x[sender], y, W)
-        out = m.new_zeros((num_receivers, *m.shape[1:]))
 
-        return out.index_add(0, receiver, m)
+        return self.edge.plan.message(
+            x, y, W, sender, receiver, num_receivers, weight_rows=weight_rows
+        )
 
     def edges(self, x: Tensor, y: Tensor, W: Tensor) -> Tensor:
         """The TP of each edge, without a sum: `natto.ops.EdgeTP`, whose batch

@@ -81,7 +81,7 @@ class FusedFrame(nn.Module):
 
         return result.reshape(*batch, *result.shape[1:])
 
-    def message(self, x, y, W, sender, receiver, num_receivers):
+    def message(self, x, y, W, sender, receiver, num_receivers, *, weight_rows=None):
         """Evaluate sender features and accumulate onto receiver atoms.
 
         Args:
@@ -91,10 +91,13 @@ class FusedFrame(nn.Module):
             sender: Sender indices, shape (E,).
             receiver: Receiver indices, shape (E,).
             num_receivers: Number of output atoms.
+            weight_rows: Optional index mapping edges to weight rows.
 
         Returns:
             Features of shape (num_receivers, S_out, F, sum(2*l+1)).
         """
+        if weight_rows is not None:
+            W = W.index_select(0, weight_rows)
         if self.scalar_plan is not None:
             return self.scalar_plan.message(x, y, W, sender, receiver, num_receivers)
         events = sender.numel()
