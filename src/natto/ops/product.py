@@ -99,6 +99,32 @@ class EdgeTP(nn.Module):
             x, y, W, input_rows, output_rows, num_outputs, weight_rows=weight_rows
         )
 
+    def indexed_product(
+        self,
+        x,
+        y,
+        W,
+        output_rows,
+        num_outputs,
+        *,
+        x_rows=None,
+        y_rows=None,
+        weight_rows=None,
+    ):
+        """Sum fused products into output rows using independent operand row maps.
+
+        Each optional integer map selects one valid operand row per event.
+        An omitted map uses the operand in event order.
+        """
+        if not hasattr(self.plan, "indexed_product"):
+            raise ValueError(
+                f"{self.strategy!r} does not support independent operand rows"
+            )
+
+        return self.plan.indexed_product(
+            x, y, W, x_rows, y_rows, weight_rows, output_rows, num_outputs
+        )
+
     def generated_arithmetic(self, input_sectors, weight_sectors, like):
         """Prepare slot expressions and coefficients for a custom fused kernel."""
         from natto.ops.codegen import ContractionArithmetic

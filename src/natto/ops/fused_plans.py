@@ -117,12 +117,20 @@ class FusedEdge(nn.Module):
         Returns:
             Shape (num_receivers, S', F, sum(2 l3 + 1)).
         """
-        num_events = len(sender)
+        return self.indexed_product(
+            x, y, W, sender, None, weight_rows, receiver, num_receivers
+        )
+
+    def indexed_product(
+        self, x, y, W, x_rows, y_rows, w_rows, output_rows, num_outputs
+    ):
+        """Contract row-indexed operands, with identity rows for omitted maps."""
+        num_events = len(output_rows)
         slots: dict[SlotName, Slot] = dict(
-            g=Slot(receiver, num_receivers),
-            x=Slot(sender, x.shape[0]),
-            w=Slot(Rows.IDENTITY if weight_rows is None else weight_rows, len(W)),
-            y=Slot(Rows.IDENTITY, num_events, channel=False),
+            g=Slot(output_rows, num_outputs),
+            x=Slot(Rows.IDENTITY if x_rows is None else x_rows, len(x)),
+            w=Slot(Rows.IDENTITY if w_rows is None else w_rows, len(W)),
+            y=Slot(Rows.IDENTITY if y_rows is None else y_rows, len(y), channel=False),
         )
 
         return self._contract(x, y, W, num_events, slots)
