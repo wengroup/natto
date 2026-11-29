@@ -99,6 +99,11 @@ class EdgeTP(nn.Module):
             x, y, W, input_rows, output_rows, num_outputs, weight_rows=weight_rows
         )
 
+    @property
+    def supports_indexed_product(self) -> bool:
+        """Whether this plan accepts independent operand row maps."""
+        return hasattr(self.plan, "indexed_product")
+
     def indexed_product(
         self,
         x,
@@ -114,9 +119,10 @@ class EdgeTP(nn.Module):
         """Sum fused products into output rows using independent operand row maps.
 
         Each optional integer map selects one valid operand row per event.
-        An omitted map uses the operand in event order.
+        An omitted operand map reads in event order. With output_rows=None,
+        each event writes its own row and num_outputs gives the event count.
         """
-        if not hasattr(self.plan, "indexed_product"):
+        if not self.supports_indexed_product:
             raise ValueError(
                 f"{self.strategy!r} does not support independent operand rows"
             )

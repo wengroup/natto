@@ -125,7 +125,8 @@ class FusedEdge(nn.Module):
         self, x, y, W, x_rows, y_rows, w_rows, output_rows, num_outputs
     ):
         """Contract row-indexed operands, with identity rows for omitted maps."""
-        num_events = len(output_rows)
+        num_events = num_outputs if output_rows is None else len(output_rows)
+        output_rows = Rows.IDENTITY if output_rows is None else output_rows
         slots: dict[SlotName, Slot] = dict(
             g=Slot(output_rows, num_outputs),
             x=Slot(Rows.IDENTITY if x_rows is None else x_rows, len(x)),
