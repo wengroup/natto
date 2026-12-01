@@ -216,10 +216,19 @@ class FusedAtom(nn.Module):
 
     requires_identical_inputs = False
 
-    def __init__(self, expr: TPExpression, L3: list[int], Nz: int, backend: Backend):
+    def __init__(
+        self,
+        expr: TPExpression,
+        L3: list[int],
+        Nz: int,
+        backend: Backend,
+        *,
+        even_only: bool = False,
+    ):
         super().__init__()
         self.Nz, self.num_paths, self.backend = Nz, len(expr.paths), backend
-        self.table = atom_table(expr, L3, Nz)
+        self.output_sectors = 1 if even_only else Nz
+        self.table = atom_table(expr, L3, Nz, even_only=even_only)
         self.symmetric = (
             _symmetric_atom_weights(self.table)
             if isinstance(backend, TileLangBackend) and expr.L1 == expr.L2
@@ -283,12 +292,12 @@ class FusedAtom(nn.Module):
                 else y.reshape(-1, *y.shape[-3:]).transpose(1, 2).flatten(2)
             )
             z = op("g", x=packed_x, w=W.transpose(1, 2), y=packed_y)
-        output_width = self.table.sizes["a"] // self.Nz
+        output_width = self.table.sizes["a"] // self.output_sectors
 
         return (
-            z.unflatten(2, (self.Nz, output_width))
+            z.unflatten(2, (self.output_sectors, output_width))
             .transpose(1, 2)
-            .reshape(*batch, self.Nz, num_channels, output_width)
+            .reshape(*batch, self.output_sectors, num_channels, output_width)
         )
 
     def multiplications(self) -> dict[str, int]:
@@ -361,7 +370,9 @@ def edge_table(
     )
 
 
-def atom_table(expr: TPExpression, L3: list[int], Nz: int) -> TermTable:
+def atom_table(
+    expr: TPExpression, L3: list[int], Nz: int, *, even_only: bool = False
+) -> TermTable:
     """The terms of the atom TP with sectors.
 
     q = (e, f, path), a = (e XOR f, component), b = (e, component of x),
@@ -373,12 +384,14 @@ def atom_table(expr: TPExpression, L3: list[int], Nz: int) -> TermTable:
     terms = []
     for e in range(Nz):
         for f in range(Nz):
+            if even_only and e != f:
+                continue
             for p, ((_, _, l3), path) in enumerate(zip(expr.paths, expr.terms)):
                 q = (e * Nz + f) * P + p
                 for t in path:
                     a = (e ^ f) * W3 + offset[l3] + t.output
                     b, c = e * W1 + t.a, f * W2 + t.b
                     terms.append((q, a, b, c, expr.coefficient(p, t)))
-    sizes = dict(q=Nz * Nz * P, a=Nz * W3, b=Nz * W1, c=Nz * W2)
+    sizes = dict(q=Nz * Nz * P, a=(1 if even_only else Nz) * W3, b=Nz * W1, c=Nz * W2)
 
     return TermTable(terms, sizes)

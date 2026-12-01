@@ -178,6 +178,8 @@ class AtomTP(nn.Module):
         backend: Where ``fused`` runs: ``torch``, ``triton`` or ``tilelang``.
             GPU backends require their optional compiler at construction and
             CUDA inputs on each call. See `natto.ops.fused.select_backend`.
+        even_only: Return just output sector zero of a fused two-sector product.
+            Both input sectors and the original path-weight indexing are retained.
         chunk: For ``fused`` on PyTorch, the target number of (row, channel,
             term) products per step, at least one row; see
             `natto.ops.fused.TorchBackend`.
@@ -193,6 +195,8 @@ class AtomTP(nn.Module):
         Nz: int = 1,
         backend: str = "torch",
         chunk: int = 2**24,
+        *,
+        even_only: bool = False,
     ):
         super().__init__()
         if Nz not in (1, 2):
@@ -201,7 +205,14 @@ class AtomTP(nn.Module):
         self.Nz = Nz
         self.backend = select_backend(backend, chunk)
         self.expression = get_tp_expression(paths, L1=L1, L2=L2)
-        self.plan = atom_plan(strategy, self.expression, L3, Nz, self.backend)
+        if even_only:
+            from natto.ops.fused_plans import FusedAtom
+
+            if strategy != "fused" or Nz != 2:
+                raise ValueError("even_only requires a fused two-sector atom TP")
+            self.plan = FusedAtom(self.expression, L3, Nz, self.backend, even_only=True)
+        else:
+            self.plan = atom_plan(strategy, self.expression, L3, Nz, self.backend)
 
     def forward(
         self, x: Tensor, y: Tensor, W: Tensor, index: Tensor | None = None
@@ -215,7 +226,8 @@ class AtomTP(nn.Module):
             index: Row of the table for each batch row, shape (...), or None.
 
         Returns:
-            Shape (..., Nz, F, sum(2 l3 + 1)).
+            Shape (..., S_out, F, sum(2 l3 + 1)). S_out is one with
+            even_only=True and Nz otherwise. Both inputs retain Nz sectors.
 
         Raises:
             ValueError: If a ``self`` strategy gets a y that is not x.
