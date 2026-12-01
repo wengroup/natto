@@ -10,6 +10,7 @@ array, for `natto.ops.MessageTP`.
 
 import math
 import typing
+from collections import defaultdict
 
 import numpy as np
 import torch
@@ -25,6 +26,7 @@ from natto.ops.fused import (
     Slot,
     SlotName,
     TermTable,
+    TileLangBackend,
     broadcast_rows,
 )
 from natto.ops.gpu import _prepare_harmonic
@@ -217,6 +219,11 @@ class FusedAtom(nn.Module):
         super().__init__()
         self.Nz, self.num_paths, self.backend = Nz, len(expr.paths), backend
         self.table = atom_table(expr, L3, Nz)
+        self.symmetric = (
+            _symmetric_atom_weights(self.table)
+            if isinstance(backend, TileLangBackend) and expr.L1 == expr.L2
+            else None
+        )
         self.one_sector_terms = sum(len(t) for t in expr.terms)
 
     def forward(
@@ -231,6 +238,10 @@ class FusedAtom(nn.Module):
         batch = torch.broadcast_shapes(*shapes)
         num_events, num_channels = math.prod(batch), x.shape[-2]
         W = W.reshape(-1, self.Nz * self.Nz * self.num_paths, num_channels)
+        table = self.table
+        if self.symmetric is not None and x is y and index is None:
+            table = self.symmetric
+            W = table.exact("weight_transform", W) @ W
         w_rows: RowMap
         if index is None:
             w_rows = Rows.SINGLE  # one set of weights for every atom
@@ -242,7 +253,7 @@ class FusedAtom(nn.Module):
             w=Slot(w_rows, W.shape[0]),
             y=Slot(broadcast_rows(y.shape[:-3], batch, y.device), y.shape[:-3].numel()),
         )
-        op = Contraction(self.table, num_events, slots, self.backend)
+        op = Contraction(table, num_events, slots, self.backend)
         # M x M uses the same packed features in both differentiable slots.
         packed_x = x.reshape(-1, *x.shape[-3:]).transpose(1, 2).flatten(2)
         packed_y = (
@@ -262,6 +273,39 @@ class FusedAtom(nn.Module):
     def multiplications(self) -> dict[str, int]:
         """Each term multiplies its coefficient by x, y and the weight."""
         return dict(channel=3 * self.one_sector_terms, row=0, forward=0)
+
+
+def _symmetric_atom_weights(table: TermTable) -> TermTable | None:
+    """Collect identical component products, preserving independent path weights."""
+    groups = defaultdict(dict)
+    coefficients = table.exact("coef", torch.empty((), dtype=torch.float64)).tolist()
+    for (q, output, i, j), coefficient in zip(
+        table.component_indices, coefficients, strict=True
+    ):
+        row = groups[output, min(i, j), max(i, j)]
+        row[q] = row.get(q, 0.0) + coefficient
+
+    # Proportional combinations of path weights share one transformed weight row.
+    combinations = {}
+    terms = []
+    for (output, i, j), row in groups.items():
+        nonzero = sorted((q, value) for q, value in row.items() if value)
+        if nonzero:
+            scale = nonzero[0][1]
+            rule = tuple((q, value / scale) for q, value in nonzero)
+            q = combinations.setdefault(rule, len(combinations))
+            terms.append((q, output, i, j, scale))
+    if not terms or len(terms) == len(table):
+        return None
+
+    transform = np.zeros((len(combinations), table.sizes["q"]))
+    for rule, index in combinations.items():
+        for q, value in rule:
+            transform[index, q] = value
+    symmetric = TermTable(terms, dict(table.sizes, q=len(combinations)))
+    symmetric.register_exact("weight_transform", transform)
+
+    return symmetric
 
 
 def edge_table(

@@ -270,3 +270,32 @@ def test_fused_atom_gpu(dtype, Nz, table, backend):
     else:
         for expected, value in zip(reference, actual):
             torch.testing.assert_close(value, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_tilelang_self_product_dispatch(monkeypatch):
+    """Shared self-products can fold weights; independent slots retain their adjoints."""
+    pytest.importorskip("tilelang")
+    p = paths(2, 2, [0, 1, 2])
+    op = AtomTP(p, 2, 2, [0, 1, 2], "fused", 2, backend="tilelang").cuda()
+    dense = AtomTP(p, 2, 2, [0, 1, 2], "dense", 2).cuda()
+    x = torch.randn(5, 2, 3, 9, device="cuda", requires_grad=True)
+    w = torch.randn(2, 2, len(p), 3, device="cuda", requires_grad=True)
+    used = []
+    contract = op.backend.contract
+
+    def track(plan, out, operands):
+        if out == "g":
+            used.append(len(plan.table))
+
+        return contract(plan, out, operands)
+
+    monkeypatch.setattr(op.backend, "contract", track)
+    op(x, x, w)
+    y = x.detach().requires_grad_()
+    actual = torch.autograd.grad(op(x, y, w).square().sum(), (x, y))
+    expected = torch.autograd.grad(dense(x, y, w).square().sum(), (x, y))
+    for a, b in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, b)
+    op(x, x, w.unsqueeze(0), torch.zeros(5, device="cuda", dtype=torch.long))
+    assert used[0] < used[1] == used[2]

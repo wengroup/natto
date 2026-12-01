@@ -162,6 +162,10 @@ class AtomTP(nn.Module):
     ``index`` selects per batch row, so that strategies such as ``folded`` work
     once per table row instead of once per batch row.
 
+    With the fused TileLang backend, passing the same tensor as both operands
+    and one set of path weights for all atoms allows symmetric component terms
+    to be combined. Indexed weight tables use the general contraction.
+
     Args:
         paths: The paths (l1, l2, l3), in the order of the weights.
         L1: Maximum weight of x, which sets its layout.
