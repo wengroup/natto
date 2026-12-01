@@ -243,12 +243,14 @@ class FusedAtom(nn.Module):
             y=Slot(broadcast_rows(y.shape[:-3], batch, y.device), y.shape[:-3].numel()),
         )
         op = Contraction(self.table, num_events, slots, self.backend)
-        z = op(
-            "g",
-            x=x.reshape(-1, *x.shape[-3:]).transpose(1, 2).flatten(2),  # (Nx, F, S W1)
-            w=W.transpose(1, 2),  # (T, F, Q)
-            y=y.reshape(-1, *y.shape[-3:]).transpose(1, 2).flatten(2),  # (Ny, F, S W2)
+        # M x M uses the same packed features in both differentiable slots.
+        packed_x = x.reshape(-1, *x.shape[-3:]).transpose(1, 2).flatten(2)
+        packed_y = (
+            packed_x
+            if y is x
+            else y.reshape(-1, *y.shape[-3:]).transpose(1, 2).flatten(2)
         )
+        z = op("g", x=packed_x, w=W.transpose(1, 2), y=packed_y)
         output_width = self.table.sizes["a"] // self.Nz
 
         return (
