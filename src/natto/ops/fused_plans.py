@@ -17,6 +17,7 @@ import torch
 from torch import Tensor, nn
 
 from natto.expression import TPExpression
+from natto.ops._atom_layout import AtomLayoutBackend
 from natto.ops.buffers import width
 from natto.ops.fused import (
     Backend,
@@ -29,7 +30,7 @@ from natto.ops.fused import (
     TileLangBackend,
     broadcast_rows,
 )
-from natto.ops.gpu import _prepare_harmonic
+from natto.ops.gpu import _ACTIVE, _prepare_harmonic
 
 
 class FusedEdge(nn.Module):
@@ -224,6 +225,13 @@ class FusedAtom(nn.Module):
             if isinstance(backend, TileLangBackend) and expr.L1 == expr.L2
             else None
         )
+        self.atom_layout = (
+            AtomLayoutBackend(backend.name)
+            if backend.name in ("triton", "tilelang")
+            and Nz == 2
+            and expr.L1 == expr.L2 == 3
+            else None
+        )
         self.one_sector_terms = sum(len(t) for t in expr.terms)
 
     def forward(
@@ -253,15 +261,28 @@ class FusedAtom(nn.Module):
             w=Slot(w_rows, W.shape[0]),
             y=Slot(broadcast_rows(y.shape[:-3], batch, y.device), y.shape[:-3].numel()),
         )
-        op = Contraction(table, num_events, slots, self.backend)
-        # M x M uses the same packed features in both differentiable slots.
-        packed_x = x.reshape(-1, *x.shape[-3:]).transpose(1, 2).flatten(2)
-        packed_y = (
-            packed_x
-            if y is x
-            else y.reshape(-1, *y.shape[-3:]).transpose(1, 2).flatten(2)
-        )
-        z = op("g", x=packed_x, w=W.transpose(1, 2), y=packed_y)
+        if (
+            self.atom_layout is not None
+            and x is y
+            and index is None
+            and x.ndim == 4
+            and x.is_cuda
+            and x.dtype == W.dtype == torch.float32
+            and _ACTIVE.get() is None
+        ):
+            # Preserve (atom, sector, channel, component) for features and their adjoints.
+            op = Contraction(table, num_events, slots, self.atom_layout)
+            z = op("g", x=x, w=W.transpose(1, 2), y=y)
+        else:
+            op = Contraction(table, num_events, slots, self.backend)
+            # M x M uses the same packed features in both differentiable slots.
+            packed_x = x.reshape(-1, *x.shape[-3:]).transpose(1, 2).flatten(2)
+            packed_y = (
+                packed_x
+                if y is x
+                else y.reshape(-1, *y.shape[-3:]).transpose(1, 2).flatten(2)
+            )
+            z = op("g", x=packed_x, w=W.transpose(1, 2), y=packed_y)
         output_width = self.table.sizes["a"] // self.Nz
 
         return (

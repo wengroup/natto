@@ -231,7 +231,7 @@ def test_self_strategy_needs_x():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("Nz, table", [(1, False), (2, True)])
+@pytest.mark.parametrize("Nz, table", [(1, False), (2, True), (2, False)])
 @pytest.mark.parametrize("backend", ["triton", "tilelang"])
 def test_fused_atom_gpu(dtype, Nz, table, backend):
     # the GPU kernels against dense on the GPU, values and two derivatives, at

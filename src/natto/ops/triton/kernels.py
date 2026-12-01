@@ -24,12 +24,21 @@ from natto.ops.gpu import (
 
 
 @triton.jit
+def _component_offset(i, stride, sector_stride, WIDTH: tl.constexpr):
+    if WIDTH:
+        return (i // WIDTH) * sector_stride + (i % WIDTH) * stride
+    return i * stride
+
+
+@triton.jit
 def _contract_kernel(
     Out, A, B, C, rows_out, rows_a, rows_b, rows_c, idx_a, idx_b, idx_c, coef,
     start, permutation, offsets, num_comp, num_events, F,
     so_r, so_f, so_k, sa_r, sa_f, sa_k, sb_r, sb_f, sb_k, sc_r, sc_f, sc_k,
     OUT_CHANNEL: tl.constexpr, ATOMIC: tl.constexpr, ATOMIC_ORDER: tl.constexpr, EVENTS: tl.constexpr,
     BLOCK: tl.constexpr, GROUPED: tl.constexpr, PARTIAL: tl.constexpr, SPLIT_OUTPUT: tl.constexpr,
+    WA: tl.constexpr = 0, WB: tl.constexpr = 0, WC: tl.constexpr = 0, WO: tl.constexpr = 0,
+    sector_a=0, sector_b=0, sector_c=0, sector_o=0,
 ):  # fmt: skip
     """Out[r_out, f, o] (+)= sum_events sum_n k A[r_a, f, ia] B[r_b, f, ib] C[r_c, f, ic]
     over the terms n of component o; without OUT_CHANNEL, summed over f too."""
@@ -68,20 +77,37 @@ def _contract_kernel(
                     ia = tl.load(idx_a + n)
                     ib = tl.load(idx_b + n)
                     ic = tl.load(idx_c + n)
-                    va = tl.load(a_base + ia * sa_k, mask=mask, other=0.0)
-                    vb = tl.load(b_base + ib * sb_k, mask=mask, other=0.0)
-                    vc = tl.load(c_base + ic * sc_k, mask=mask, other=0.0)
+                    va = tl.load(
+                        a_base + _component_offset(ia, sa_k, sector_a, WA),
+                        mask=mask,
+                        other=0.0,
+                    )
+                    vb = tl.load(
+                        b_base + _component_offset(ib, sb_k, sector_b, WB),
+                        mask=mask,
+                        other=0.0,
+                    )
+                    vc = tl.load(
+                        c_base + _component_offset(ic, sc_k, sector_c, WC),
+                        mask=mask,
+                        other=0.0,
+                    )
                     acc += tl.load(coef + n) * va * vb * vc
         # Partial buffers are uninitialized: write unused components as zero too.
         if PARTIAL or hi > lo:
             if OUT_CHANNEL:
-                target = Out + r_out * so_r + f * so_f + o * so_k
+                target = (
+                    Out
+                    + r_out * so_r
+                    + f * so_f
+                    + _component_offset(o, so_k, sector_o, WO)
+                )
                 if ATOMIC:
                     tl.atomic_add(target, acc, mask=f < F, sem=ATOMIC_ORDER)
                 else:
                     tl.store(target, acc, mask=f < F)
             else:
-                target = Out + r_out * so_r + o * so_k
+                target = Out + r_out * so_r + _component_offset(o, so_k, sector_o, WO)
                 if ATOMIC:
                     tl.atomic_add(target, tl.sum(acc), sem=ATOMIC_ORDER)
                 else:
