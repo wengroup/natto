@@ -212,16 +212,23 @@ def get_metric(ell: int) -> CompactArray:
     coefficients as weights, the full components that retained components j and k
     both contribute to.
     """
-    lift = _lift_columns(ell)
-    size = 2 * ell + 1
+    # Permutations of a Cartesian index share one lift row. Count them once.
+    retained = {counts: j for j, counts in enumerate(get_retained_components(ell))}
     entries = {}
-    for j in range(size):
-        for k in range(size):
-            value = sum(c * lift[k].get(alpha, 0) for alpha, c in lift[j].items())
-            if value:
-                entries[j, k] = Fraction(value)
+    for counts in get_monomials(ell):
+        a, b, _ = counts
+        multiplicity = math.comb(ell, a) * math.comb(ell - a, b)
+        row = _reduce_counts(counts)
+        for left, u in row.items():
+            for right, v in row.items():
+                key = retained[left], retained[right]
+                entries[key] = entries.get(key, 0) + multiplicity * u * v
 
-    return CompactArray((size, size), entries)
+    size = len(retained)
+
+    return CompactArray(
+        (size, size), {key: Fraction(value) for key, value in entries.items() if value}
+    )
 
 
 @functools.cache
