@@ -10,7 +10,7 @@ import json
 import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from importlib.metadata import version
 from pathlib import Path
@@ -132,6 +132,37 @@ class TileLangSchedule:
             raise ValueError("threads must cover every reduced channel")
 
 
+class FixedGPUProfile:
+    """Select a fixed schedule by output slot, independently of graph and model size.
+
+    Args:
+        backend: Triton or TileLang backend selected by the model.
+        base: Schedule used for ordinary contractions.
+        event_weight: Overrides for channelled per-event weight outputs.
+        shared_weight: Overrides for channelled shared weight outputs.
+    """
+
+    def __init__(self, backend, base, event_weight=None, shared_weight=None):
+        self.backend = backend
+        schedule = _schedule_type(backend)
+        self.base = schedule(**base)
+        self.event_weight = replace(self.base, **(event_weight or {}))
+        self.shared_weight = replace(self.base, **(shared_weight or {}))
+
+    def _select(self, backend, op, out, tensors):
+        from natto.ops.fused import Rows
+
+        if backend != self.backend:
+            return DEFAULTS[backend]
+        if out == "w" and op.slots[out].channel:
+            if op.slots[out].rows is Rows.IDENTITY:
+                return self.event_weight
+            if op.slots[out].rows is Rows.SINGLE:
+                return self.shared_weight
+
+        return self.base
+
+
 class GPUProfile:
     """Saved schedules for matching devices, software and contraction workloads.
 
@@ -238,17 +269,23 @@ class GPUProfile:
         return self._keys[signature]
 
 
+def gpu_execution_active() -> bool:
+    """Return whether the caller has supplied an execution policy in this context."""
+    return _ACTIVE.get() is not None
+
+
 @contextmanager
 def gpu_execution(*, profile=None, triton=None, tilelang=None):
     """Apply GPU settings to the enclosed forward and derivative workload.
 
     Args:
-        profile: GPUProfile or JSON filename. Missing entries fall back to defaults.
+        profile: FixedGPUProfile, saved GPUProfile, or JSON filename. Missing
+            entries in saved profiles fall back to defaults.
         triton: Optional TritonSchedule; overrides the profile for Triton.
         tilelang: Optional TileLangSchedule; overrides the profile for TileLang.
 
     Yields:
-        The loaded profile, or None. Inspect its hit/miss counts if desired.
+        The active profile, or None. Saved GPUProfile instances track hits and misses.
 
     Raises:
         TypeError: If a manual schedule has the wrong backend type.
@@ -258,7 +295,7 @@ def gpu_execution(*, profile=None, triton=None, tilelang=None):
     for value, cls in ((triton, TritonSchedule), (tilelang, TileLangSchedule)):
         if value is not None and not isinstance(value, cls):
             raise TypeError(f"expected {cls.__name__}")
-    if profile is not None and not isinstance(profile, GPUProfile):
+    if profile is not None and not isinstance(profile, (FixedGPUProfile, GPUProfile)):
         profile = GPUProfile.load(profile)
     token = _ACTIVE.set(_Execution(profile, dict(triton=triton, tilelang=tilelang)))
     try:

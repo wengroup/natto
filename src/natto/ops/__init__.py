@@ -24,7 +24,14 @@ from natto.ops.buffers import (
     width,
 )
 from natto.ops.frame import CompactRotation, edge_frame
-from natto.ops.gpu import GPUProfile, TileLangSchedule, TritonSchedule, gpu_execution
+from natto.ops.gpu import (
+    FixedGPUProfile,
+    GPUProfile,
+    TileLangSchedule,
+    TritonSchedule,
+    gpu_execution,
+    gpu_execution_active,
+)
 from natto.ops.harmonics import Harmonics
 from natto.ops.message import MESSAGE_STRATEGIES, MessageTP, WeightRows
 from natto.ops.product import AtomTP, EdgeTP
@@ -36,10 +43,12 @@ __all__ = [
     "EDGE_STRATEGIES",
     "GENERAL_STRATEGY",
     "MESSAGE_STRATEGIES",
+    "FixedGPUProfile",
     "GPUProfile",
     "TileLangSchedule",
     "TritonSchedule",
     "gpu_execution",
+    "gpu_execution_active",
     "tune_gpu",
     "AtomTP",
     "CompactRotation",
