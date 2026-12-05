@@ -13,7 +13,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ops = ["torch"]
+triton = ["triton"]
+tilelang = ["tilelang"]
 test = [
     "pytest",
 ]

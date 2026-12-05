@@ -72,8 +72,9 @@ evaluated is up to the caller.
 ## Batched operations (`natto.ops`)
 
 The submodule `natto.ops` evaluates compact features in PyTorch, batched and with
-gradients. It needs PyTorch (`pip install natto[ops]`); nothing else in natto
-imports it. Features have shape `(..., S, F, (L + 1)^2)`: S sectors (1, or 2 with a
+gradients. Before using this submodule, install the
+[PyTorch build for your platform](https://pytorch.org/get-started/locally/).
+Features have shape `(..., S, F, (L + 1)^2)`: S sectors (1, or 2 with a
 Z2 grading where sector 1 is odd), F channels, and the compact layout.
 
 | name | what it is |

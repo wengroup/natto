@@ -120,14 +120,6 @@ For more, see the [documentation](https://wengroup.github.io/natto/).
 
 ## Citation
 
-Wen, M., 2026. Reusable Operators for Irreducible Cartesian Tensor Decomposition and Coupling. arXiv preprint arXiv:2609.05971.
+If you use Natto in your work, please cite the following paper.
 
-```latex
-@article{wen2026reusable,
-  title   = {Reusable Operators for Irreducible Cartesian Tensor Decomposition and Coupling},
-  author  = {Wen, Mingjian},
-  journal = {arXiv preprint arXiv:2609.05971},
-  year    = {2026},
-  doi     = {10.48550/arXiv.2609.05971},
-}
-```
+> [**Reusable operators for irreducible Cartesian tensor decomposition and coupling**](https://doi.org/10.1063/5.0359423). Mingjian Wen. *The Journal of Chemical Physics*, 165, 194109, 2026.

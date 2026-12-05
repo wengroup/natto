@@ -2,14 +2,14 @@
 products and message passing.
 
 The exact coefficients come from `natto.compact` and `natto.expression`; this
-subpackage evaluates them on batches of features, with gradients. It needs PyTorch,
-installed with ``pip install natto[ops]``; the rest of natto does not import it.
+subpackage evaluates them on batches of features, with gradients. Install PyTorch
+for your platform before using this subpackage.
 """
 
 try:
     import torch  # noqa: F401
 except ImportError as error:
-    raise ImportError("natto.ops needs PyTorch: pip install natto[ops]") from error
+    raise ImportError("Install PyTorch for your platform before using natto.ops.") from error
 
 from natto.ops.buffers import (
     ExactBufferList,
