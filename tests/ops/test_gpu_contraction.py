@@ -20,6 +20,34 @@ from .helpers import check_gpu_precision
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_radial_weight_gradient_retained_graph():
+    """A spatial contraction must support repeated force queries on one graph."""
+    pytest.importorskip("triton")
+    table = TermTable(
+        [(0, 0, 0, 0, 1.0), (1, 0, 0, 1, -0.5)], dict(q=2, a=1, b=1, c=2)
+    ).cuda()
+    pairs = torch.tensor([1, 0, 0, 1, 2], device="cuda")
+    slots = dict(
+        g=Slot(Rows.IDENTITY, 5),
+        x=Slot(Rows.IDENTITY, 5),
+        w=Slot(pairs, 3),
+        y=Slot(Rows.IDENTITY, 5, channel=False),
+    )
+    op = Contraction(table, 5, slots, select_backend("triton"))
+    x = torch.randn(5, 32, 1, device="cuda", requires_grad=True)
+    y = torch.randn(5, 2, device="cuda", requires_grad=True)
+    w = torch.randn(3, 2, 32, device="cuda", requires_grad=True)
+    output = op("g", x=x, y=y, w=w.transpose(1, 2))
+    reference = x.squeeze(-1) * (
+        w[pairs, 0] * y[:, 0:1] - 0.5 * w[pairs, 1] * y[:, 1:2]
+    )
+    expected = torch.autograd.grad(reference.sum(), (x, w, y))
+    for retain in (True, False):
+        actual = torch.autograd.grad(output.sum(), (x, w, y), retain_graph=retain)
+        torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_channel_free_indexed_weight_double_backward():
     pytest.importorskip("triton")
     table = TermTable([(0, 0, 0, 0, 1)], dict(q=1, a=1, b=1, c=1)).cuda()

@@ -396,30 +396,45 @@ class _Contract(torch.autograd.Function):
         op, out = ctx.op, ctx.out
         slots = [s for s in SLOTS if s != out]
         tensors = dict(zip(slots, ctx.saved_tensors), **{out: grad})
-        grads = []
-        for n, s in enumerate(slots):
-            if ctx.needs_input_grad[2 + n]:
-                # The radial projection stores channels contiguously. Match that
-                # layout in its differentiable adjoint; doing so in the final
-                # parameter backward raises peak memory for force-loss training.
-                radial_adjoint = (
-                    s == "w"
-                    and op.backend.name == "triton"
-                    and torch.is_grad_enabled()
-                    and op.slots["w"].channel
-                    and isinstance(op.slots["w"].rows, Tensor)
-                    and not op.slots["y"].channel
-                    and tensors["w"].stride(1) == 1
-                )
-                derivative = op
-                if radial_adjoint != op.channel_contiguous_weight_grad:
-                    derivative = copy.copy(op)
-                    derivative.channel_contiguous_weight_grad = radial_adjoint
-                grads.append(derivative(s, **{t: tensors[t] for t in SLOTS if t != s}))
-            else:
-                grads.append(None)
+        needed = dict(zip(slots, ctx.needs_input_grad[2:]))
+        radial = (
+            needed.get("w", False)
+            and op.backend.name == "triton"
+            and op.slots["w"].channel
+            and isinstance(op.slots["w"].rows, Tensor)
+            and not op.slots["y"].channel
+            and tensors["w"].stride(1) == 1
+        )
+        # Finish the two consumers of the projected weights before allocating
+        # their gradient. Keep the original input order for autograd's return.
+        release_weights = (
+            radial
+            and out == "g"
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        )
+        order = ("x", "y", "w") if release_weights else slots
+        grads = dict.fromkeys(slots)
+        for s in order:
+            if not needed[s]:
+                continue
+            if s == "w" and release_weights:
+                # Retained graphs must keep the original tensors for the next pass.
+                ctx.maybe_clear_saved_tensors()
+                del tensors["w"]
 
-        return None, None, *grads
+            # Match the projection layout in differentiable backward and when
+            # releasing radial weights to avoid a full transpose copy.
+            radial_adjoint = (
+                s == "w" and radial and (torch.is_grad_enabled() or release_weights)
+            )
+            derivative = op
+            if radial_adjoint != op.channel_contiguous_weight_grad:
+                derivative = copy.copy(op)
+                derivative.channel_contiguous_weight_grad = radial_adjoint
+            grads[s] = derivative(s, **{t: tensors[t] for t in SLOTS if t != s})
+
+        return None, None, *grads.values()
 
 
 def _contract_torch(
