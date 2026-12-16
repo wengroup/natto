@@ -39,14 +39,17 @@ class AtomLayoutBackend:
 
                     from natto.ops.triton.kernels import _contract_kernel
 
-                    identity = torch.arange(events, device=result.device)
-                    single = torch.zeros_like(identity)
-                    maps = [single if s == "w" else identity for s in (out, *inputs)]
                     block = schedule.shared_events if shared else 1
                     strides = [
                         k
-                        for v in (result, *values)
-                        for k in (v.stride(0), v.stride(2), v.stride(3))
+                        for slot, v in zip(
+                            (out, *inputs), (result, *values), strict=True
+                        )
+                        for k in (
+                            0 if slot == "w" else v.stride(0),
+                            v.stride(2),
+                            v.stride(3),
+                        )
                     ]
                     _contract_kernel[
                         (
@@ -57,12 +60,12 @@ class AtomLayoutBackend:
                     ](
                         result,
                         *values,
-                        *maps,
+                        *([None] * 4),  # implicit operand rows
                         *indices.unbind(),
                         coef,
                         start,
-                        identity,
-                        identity,
+                        None,  # no receiver permutation
+                        None,  # no receiver offsets
                         width,
                         events,
                         channels,

@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from natto.ops.codegen import compile_source, emit
+from natto.ops.triton.kernels import row_index
 
 
 @lru_cache(maxsize=128)
@@ -32,7 +33,7 @@ def kernel(plan, split_output=False):
 
     return compile_source(
         "".join(parts),
-        dict(__name__=__name__, triton=triton, tl=tl),
+        dict(__name__=__name__, triton=triton, tl=tl, row_index=row_index),
         "_contract_kernel",
     )
 
@@ -51,7 +52,7 @@ def _contract_kernel(
     if PARTIAL:
         r_out = tl.program_id(0).to(tl.int64)
     else:
-        r_out = tl.load(rows_out + e0).to(tl.int64)
+        r_out = row_index(rows_out, e0)
     if OUT_CHANNEL:
         f = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
         f_blocks = 1
@@ -65,9 +66,9 @@ _OUTPUT = """    acc = tl.zeros([BLOCK], dtype=Out.dtype.element_ty)
         ff = f + fb * BLOCK
         mask = ff < F
         for ev in range(e0, e1):
-            a_base = A + tl.load(rows_a + ev).to(tl.int64) * sa_r + ff * sa_f
-            b_base = B + tl.load(rows_b + ev).to(tl.int64) * sb_r + ff * sb_f
-            c_base = C + tl.load(rows_c + ev).to(tl.int64) * sc_r + ff * sc_f
+            a_base = A + row_index(rows_a, ev) * sa_r + ff * sa_f
+            b_base = B + row_index(rows_b, ev) * sb_r + ff * sb_f
+            c_base = C + row_index(rows_c, ev) * sc_r + ff * sc_f
 {arithmetic}
             acc += value
     if OUT_CHANNEL:

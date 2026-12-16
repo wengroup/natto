@@ -14,13 +14,21 @@ import torch
 import triton
 import triton.language as tl
 
-from natto.ops.fused import INDEX, SLOTS, Contraction, Rows, Slot, SlotName
+from natto.ops.fused import INDEX, SLOTS, Contraction, Rows, SlotName
 from natto.ops.gpu import (
     _receiver_groups,
     _receiver_order,
     _resolve_execution,
     _selected_schedule,
 )
+
+
+@triton.jit
+def row_index(rows, event):
+    if rows is None:
+        return event.to(tl.int64)
+    else:
+        return tl.load(rows + event).to(tl.int64)
 
 
 @triton.jit
@@ -52,7 +60,7 @@ def _contract_kernel(
         if PARTIAL:
             r_out = tl.program_id(0).to(tl.int64)
         else:
-            r_out = tl.load(rows_out + e0).to(tl.int64)
+            r_out = row_index(rows_out, e0)
     if OUT_CHANNEL:
         f = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
         f_blocks = 1
@@ -70,9 +78,9 @@ def _contract_kernel(
             mask = ff < F
             for position in range(e0, e1):
                 ev = tl.load(permutation + position) if GROUPED else position
-                a_base = A + tl.load(rows_a + ev).to(tl.int64) * sa_r + ff * sa_f
-                b_base = B + tl.load(rows_b + ev).to(tl.int64) * sb_r + ff * sb_f
-                c_base = C + tl.load(rows_c + ev).to(tl.int64) * sc_r + ff * sc_f
+                a_base = A + row_index(rows_a, ev) * sa_r + ff * sa_f
+                b_base = B + row_index(rows_b, ev) * sb_r + ff * sb_f
+                c_base = C + row_index(rows_c, ev) * sc_r + ff * sc_f
                 for n in range(lo, hi):
                     ia = tl.load(idx_a + n)
                     ib = tl.load(idx_b + n)
@@ -149,18 +157,21 @@ def contract(
     if op.channel_contiguous_weight_grad or indexed_feature:
         rows, channels, components = shape
         result = like.new_zeros((rows, components, channels)).transpose(1, 2)
+    elif two_stage or (
+        execution.contraction == "generated"
+        and slots[out].rows is Rows.IDENTITY
+        and shape[0] == op.num_events
+    ):
+        # Generated direct stores cover even components with no terms.
+        result = like.new_empty(shape)
     else:
-        result = like.new_empty(shape) if two_stage else like.new_zeros(shape)
+        result = like.new_zeros(shape)
 
-    def row_map(slot: Slot) -> torch.Tensor:
-        if slot.rows is Rows.IDENTITY:
-            return torch.arange(op.num_events, device=like.device)
-        if slot.rows is Rows.SINGLE:
-            return torch.zeros(op.num_events, dtype=torch.long, device=like.device)
-
-        return slot.rows.contiguous()
-
-    rows = {s: row_map(slots[s]) for s in SLOTS}
+    # Implicit rows use the event number, with zero row stride for shared weights.
+    rows = {
+        s: slot.rows.contiguous() if isinstance(slot.rows, torch.Tensor) else None
+        for s, slot in slots.items()
+    }
     groups = execution.harmonic_groups
     if groups is not None:
         _launch_harmonic(op, out, tensors, result, rows, groups, schedule)
@@ -203,8 +214,7 @@ def contract(
 
             order = _receiver_order(op)
             maps = [
-                order if slots[s].rows is Rows.IDENTITY else rows[s][order]
-                for s in (out, *inputs)
+                order if rows[s] is None else rows[s][order] for s in (out, *inputs)
             ]
             grid = (triton.cdiv(op.num_events, 8), channel_blocks, output_width)
             segmented_kernel(plan)[grid](
@@ -238,7 +248,7 @@ def contract(
             table.exact("coef", like),
             op.num_events,
             num_channels,
-            *_strides(slots[out], target),
+            *_strides(slots[out], target, partial=two_stage),
             *_strides(slots[inputs[0]], a),
             *_strides(slots[inputs[1]], b),
             *_strides(slots[inputs[2]], c),
@@ -259,7 +269,7 @@ def contract(
             target, a, b, c, rows[out], rows[inputs[0]], rows[inputs[1]], rows[inputs[2]],
             index[inputs[0]], index[inputs[1]], index[inputs[2]], coef, start,
             permutation, offsets, output_width, op.num_events, num_channels,
-            *_strides(slots[out], target),
+            *_strides(slots[out], target, partial=two_stage),
             *_strides(slots[inputs[0]], a), *_strides(slots[inputs[1]], b),
             *_strides(slots[inputs[2]], c),
             ATOMIC_ORDER=schedule.atomic_order,
@@ -290,15 +300,17 @@ def _launch_harmonic(op, out, tensors, result, rows, groups, schedule):
         groups.exact("coef", a), groups.output_start, result.shape[2],
         op.num_events, channels, *_strides(slots[out], result),
         *_strides(slots[inputs[0]], a), *_strides(slots[inputs[1]], b),
-        y.stride(0), y.stride(1), ATOMIC=slots[out].rows is not Rows.IDENTITY,
+        0 if slots["y"].rows is Rows.SINGLE else y.stride(0), y.stride(1), ATOMIC=slots[out].rows is not Rows.IDENTITY,
         ATOMIC_ORDER=schedule.atomic_order,
         EVENTS=block, BLOCK=schedule.block_f, GROUPS=groups.pairs.shape[1],
         TERMS=groups.max_terms, num_warps=schedule.num_warps
     )  # fmt: skip
 
 
-def _strides(slot, tensor):
+def _strides(slot, tensor, *, partial=False):
+    # A two-stage reduction writes separate partial rows before summing.
+    row = 0 if slot.rows is Rows.SINGLE and not partial else tensor.stride(0)
     if slot.channel:
-        return tensor.stride(0), tensor.stride(1), tensor.stride(2)
+        return row, tensor.stride(1), tensor.stride(2)
 
-    return tensor.stride(0), 0, tensor.stride(1)
+    return row, 0, tensor.stride(1)
