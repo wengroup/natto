@@ -140,7 +140,13 @@ def contract(
     schedule = schedule or _selected_schedule("triton", op, out, tensors)
     execution = _resolve_execution(schedule, op, out)
     two_stage = execution.two_stage
-    if op.channel_contiguous_weight_grad:
+    # Keep neighboring channels together for atomic adds to atom features.
+    indexed_feature = (
+        out in ("g", "x")
+        and slots[out].channel
+        and isinstance(slots[out].rows, torch.Tensor)
+    )
+    if op.channel_contiguous_weight_grad or indexed_feature:
         rows, channels, components = shape
         result = like.new_zeros((rows, components, channels)).transpose(1, 2)
     else:
