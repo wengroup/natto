@@ -7,6 +7,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/wengroup/natto/releases/tag/v0.2.0) - 2026-12-30
+
+### Added
+
+- Added `CITATION.cff` with the preferred citation for natto.
+
+## [0.1.0](https://github.com/wengroup/natto/releases/tag/v0.1.0) - 2026-12-16
+
 ### Added
 
 - `natto.compact`: compact coordinates of ICTs (at most one `z` index per stored

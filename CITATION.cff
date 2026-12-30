@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+type: software
+title: Natto
+message: If you use Natto, please cite the paper below.
+authors:
+- family-names: Wen
+  given-names: Mingjian
+  orcid: https://orcid.org/0000-0003-0013-575X
+repository-code: https://github.com/wengroup/natto
+preferred-citation:
+  type: article
+  authors:
+  - family-names: Wen
+    given-names: Mingjian
+    orcid: https://orcid.org/0000-0003-0013-575X
+  title: Reusable operators for irreducible Cartesian tensor decomposition and coupling
+  journal: The Journal of Chemical Physics
+  year: 2026
+  volume: 165
+  issue: 19
+  start: 194109
+  doi: 10.1063/5.0359423
